@@ -15,6 +15,9 @@ MAX_RESPONSE_BYTES = 2**20
 
 
 class GitHubReleases:
+    def __init__(self, *, asset_name: str = SETUP_FILENAME):
+        self._asset_name = asset_name
+
     def latest_release(self) -> Release:
         request = Request(
             LATEST_RELEASE_API,
@@ -50,7 +53,7 @@ class GitHubReleases:
             raise UpdateError(invalid_response)
         has_installer = any(
             isinstance(asset, dict)
-            and asset.get("name") == SETUP_FILENAME
+            and asset.get("name") == self._asset_name
             and asset.get("state") == "uploaded"
             and type(size := asset.get("size")) is int
             and size > 0

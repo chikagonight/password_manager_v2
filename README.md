@@ -1,6 +1,45 @@
 # passwordSafe
 
-Локальный менеджер паролей для Windows с зашифрованным хранилищем.
+Локальный менеджер паролей для Windows и Ubuntu 24.04 x86_64 с зашифрованным хранилищем.
+
+## Linux: запуск и перенос из Windows
+
+Скачайте `passwordSafe-linux-x86_64.tar.gz` из GitHub Releases. Распакуйте архив в отдельный каталог:
+
+```bash
+tar -xzf passwordSafe-linux-x86_64.tar.gz
+./passwordSafe/passwordSafe
+```
+
+Python устанавливать не требуется. Нужен графический сеанс X11 либо Wayland с XWayland.
+Для обновления закройте приложение и распакуйте новую версию в новую папку; данные хранятся отдельно.
+
+Хранилище Linux: `~/.local/share/passwordSafe/vault.pm2`. Для переноса закройте приложение на обеих ОС
+и скопируйте туда `vault.pm2` из `%APPDATA%\passwordSafe\` в Windows (для старых установок —
+`%APPDATA%\PasswordManagerV2\`). Не заменяйте существующее хранилище без отдельной резервной копии.
+Мастер-пароль остаётся прежним. Экспортировать открытый CSV не нужно; автоматической синхронизации между ОС нет.
+Сторонние менеджеры истории буфера обмена Linux могут сохранять скопированные пароли независимо от автоочистки приложения.
+
+### Сборка Linux
+
+Используйте Docker на Linux. Контекст сборки должен содержать только исходники и файлы сборки, без хранилищ,
+CSV, секретов и локальных виртуальных окружений. Например, экспортируйте закоммиченную версию через `git archive`.
+В корне такой копии выполните:
+
+```bash
+docker build -f packaging/linux/Dockerfile -t password-safe-build:ubuntu24 .
+mkdir -p "$PWD/linux-work"
+docker run --network none --user "$(id -u):$(id -g)" \
+  -e HOME=/work/home \
+  -v "$PWD:/src:ro" -v "$PWD/linux-work:/work" \
+  password-safe-build:ubuntu24 bash /src/build-linux.sh
+```
+
+Результат: `linux-work/dist/passwordSafe-linux-x86_64.tar.gz` и контрольная сумма `.sha256`.
+Сборочный образ использует Ubuntu 24.04 и Python 3.14 из стороннего PPA deadsnakes;
+Python-зависимости фиксируются общим `requirements-build.lock`. Перед упаковкой выполняются линтер,
+модульные и GUI-тесты под Xvfb; после упаковки — проверка запуска GUI на изолированных данных.
+Проверка обновлений Linux ищет Linux-архив, Windows — Windows-установщик.
 
 ## Требования для сборки
 

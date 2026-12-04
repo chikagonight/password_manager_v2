@@ -13,7 +13,7 @@ from password_safe.application import PasswordSafe
 from password_safe.ports import CsvImportData, PasswordClipboard, ProgressCallback
 from password_safe.ports import ImportRecordsError as ImportRecordsError
 from password_safe.ports import ValidationError as ValidationError
-from password_safe.updates import UpdateChecker
+from password_safe.updates import LINUX_FILENAME, SETUP_FILENAME, UpdateChecker
 from password_safe.version import APP_VERSION
 from utils.browser_csv import BrowserCsvError, read_browser_csv
 from utils.github_releases import RELEASES_URL, GitHubReleases
@@ -85,7 +85,8 @@ def main() -> None:
 
         return TkClipboard(window)
 
-    update_checker = UpdateChecker(APP_VERSION, GitHubReleases().latest_release)
+    asset_name = SETUP_FILENAME if os.name == "nt" else LINUX_FILENAME
+    update_checker = UpdateChecker(APP_VERSION, GitHubReleases(asset_name=asset_name).latest_release, asset_name=asset_name)
     Ui(
         app, data_dir=app.data_dir, clipboard_factory=clipboard_factory,
         check_updates=update_checker.check, releases_url=RELEASES_URL,
