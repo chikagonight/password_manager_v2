@@ -21,7 +21,7 @@ from password_safe.ports import ImportRecordsError, MigrationIncomplete, Passwor
 from password_safe.updates import SETUP_FILENAME, Release, UpdateError
 from password_safe.version import APP_VERSION
 from record_window import RecordWindow
-from ui_compat import configure_stable_windows_dpi
+from ui_compat import configure_linux_scaling, configure_stable_windows_dpi
 from utils.tk_clipboard import protect_password_entry
 
 configure_stable_windows_dpi()
@@ -51,7 +51,11 @@ class Ui(ctk.CTk):
         self._releases_url = releases_url
         ctk.set_default_color_theme("dark-blue")
         ctk.set_appearance_mode(str(self.password_manager_app.settings["theme"]))
+        linux_dpi = configure_linux_scaling()
         super().__init__()
+        if linux_dpi is not None and self.tk.call("tk", "windowingsystem") == "x11":
+            # Match Tk's point-to-pixel conversion to Xft before creating any widgets.
+            self.tk.call("tk", "scaling", linux_dpi / 72)
 
         self.title(f"{APP_TITLE} {APP_VERSION}")
         self.geometry("600x760")
@@ -99,14 +103,14 @@ class Ui(ctk.CTk):
         container.grid_columnconfigure(0, weight=1)
 
         is_existing = self.password_manager_app.vault_exists
-        heading = "Разблокировать хранилище" if is_existing else "Создать безопасное хранилище"
+        heading = "Разблокировать хранилище" if is_existing else "Создать хранилище"
         description = (
             "Введите мастер-пароль."
             if is_existing
             else f"Минимум {MIN_MASTER_PASSWORD_LENGTH} символов. Лучше выбрать длинную фразу из нескольких "
             "случайных слов. Забытый мастер-пароль восстановить нельзя."
         )
-        ctk.CTkLabel(container, text=heading, font=ctk.CTkFont(size=24, weight="bold")).grid(
+        ctk.CTkLabel(container, text=heading, font=ctk.CTkFont(size=24, weight="bold"), wraplength=360).grid(
             row=0, column=0, padx=24, pady=(28, 8), sticky="ew"
         )
         ctk.CTkLabel(container, text=description, wraplength=400).grid(
