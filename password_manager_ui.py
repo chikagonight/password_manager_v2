@@ -5,7 +5,7 @@ import threading
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import customtkinter as ctk
 
@@ -26,9 +26,6 @@ from utils.tk_clipboard import protect_password_entry
 
 configure_stable_windows_dpi()
 
-RECORDS_BATCH_SIZE = 20
-RECORDS_PER_RENDER_TICK = 2
-RECORD_RENDER_INTERVAL_MS = 16
 SEARCH_DEBOUNCE_MS = 180
 OUTLINE_BUTTON_STYLE = {
     "fg_color": "transparent",
@@ -69,11 +66,7 @@ class Ui(ctk.CTk):
         self._clipboard_job: str | None = None
         self._status_job: str | None = None
         self._search_job: str | None = None
-        self._record_render_job: str | None = None
         self._clipboard: PasswordClipboard | None = None
-        self._record_results: list[PasswordRecord] = []
-        self._rendered_record_count = 0
-        self._load_more_button: ctk.CTkButton | None = None
         self._import_running = False
         self._import_poll_job: str | None = None
         self._import_queue: queue.Queue[tuple] = queue.Queue()
@@ -88,9 +81,6 @@ class Ui(ctk.CTk):
     def show_lock_screen(self) -> None:
         self._cancel_lock_timer()
         self._cancel_search_refresh()
-        self._record_results.clear()
-        self._rendered_record_count = 0
-        self._load_more_button = None
         if self._focus_job:
             self.after_cancel(self._focus_job)
             self._focus_job = None
@@ -268,11 +258,54 @@ class Ui(ctk.CTk):
         self.records_count_label = ctk.CTkLabel(search_frame, text="", text_color="gray60", height=16)
         self.records_count_label.grid(row=1, column=0, columnspan=2, pady=(1, 0), sticky="e")
 
-        self.records_field = ctk.CTkScrollableFrame(self.records_tab, border_width=1)
-        self.records_field.grid(row=1, column=0, padx=5, pady=(3, 5), sticky="nsew")
-        self.records_field.grid_columnconfigure(0, weight=1)
-        self._record_name_font = ctk.CTkFont(size=15, weight="bold")
-        self._record_action_font = ctk.CTkFont(size=12)
+        table_frame = ctk.CTkFrame(self.records_tab, fg_color="transparent")
+        table_frame.grid(row=1, column=0, padx=5, pady=(3, 5), sticky="nsew")
+        table_frame.grid_columnconfigure(0, weight=1)
+        table_frame.grid_rowconfigure(0, weight=1)
+        self.records_table = ttk.Treeview(
+            table_frame, columns=("name", "service", "login"), show="headings",
+            selectmode="browse", style="Records.Treeview",
+        )
+        self.records_table.grid(row=0, column=0, sticky="nsew")
+        for column, title, width in (
+            ("name", "Запись", 180), ("service", "Сервис", 135), ("login", "Логин", 140),
+        ):
+            self.records_table.heading(column, text=title)
+            self.records_table.column(column, width=width, minwidth=60)
+        scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self.records_table.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.records_table.configure(yscrollcommand=scrollbar.set)
+        self.records_table.bind("<<TreeviewSelect>>", self._update_record_actions)
+        self.records_table.bind("<Return>", self._open_selected_record)
+        self.records_table.bind("<Double-1>", self._open_clicked_record)
+        self._style_records_table()
+
+        actions = ctk.CTkFrame(self.records_tab, fg_color="transparent")
+        actions.grid(row=2, column=0, padx=5, pady=(0, 5), sticky="ew")
+        self._record_buttons = {}
+        for column, (action, title, command) in enumerate((
+            ("login", "Копировать логин", lambda: self._copy_selected_field("login", "Логин")),
+            ("password", "Копировать пароль", lambda: self._copy_selected_field("password", "Пароль")),
+            ("open", "Открыть", self._open_selected_record),
+        )):
+            actions.grid_columnconfigure(column, weight=1, uniform="record-actions")
+            button = ctk.CTkButton(actions, text=title, command=command, state="disabled", width=0)
+            button.grid(row=0, column=column, padx=2, sticky="ew")
+            self._record_buttons[action] = button
+
+    def _style_records_table(self) -> None:
+        dark = ctk.get_appearance_mode() == "Dark"
+        background, foreground = ("#242424", "#f2f2f2") if dark else ("#ffffff", "#202020")
+        style = ttk.Style(self)
+        style.configure("Records.Treeview", background=background, fieldbackground=background,
+                        foreground=foreground, rowheight=max(24, self.winfo_pixels("18p")))
+        style.map("Records.Treeview", background=[("selected", "#245589")],
+                  foreground=[("selected", "#ffffff")])
+        # Native Tk themes draw their own heading backgrounds.
+        if style.theme_use() in {"alt", "clam", "classic", "default"}:
+            style.configure("Records.Treeview.Heading", foreground=foreground,
+                            background="#383838" if dark else "#e8e8e8")
+            style.map("Records.Treeview.Heading", background=[("active", "#474747" if dark else "#d7d7d7")])
 
     def _create_record_form(self) -> None:
         self.create_tab.grid_columnconfigure(0, weight=1)
@@ -453,29 +486,28 @@ class Ui(ctk.CTk):
                 messagebox.showerror(title, str(exc), parent=self)
 
     def refresh_records(self) -> None:
-        if self.password_manager_app.is_locked or not hasattr(self, "records_field"):
+        if self.password_manager_app.is_locked or not hasattr(self, "records_table"):
             return
         self._cancel_search_refresh()
-        self._cancel_record_render()
-        for child in self.records_field.winfo_children():
-            child.destroy()
-        query = self.search_records_input.get() if hasattr(self, "search_records_input") else ""
-        has_query = bool(query.strip())
-        all_records = self.password_manager_app.get_records()
-        self._record_results = self.password_manager_app.get_records(query) if has_query else all_records
-        total_count = len(all_records)
-        result_count = len(self._record_results)
-        count_text = f"Найдено: {result_count} из {total_count}" if has_query else f"Всего записей: {total_count}"
-        self.records_count_label.configure(text=count_text)
-        self._rendered_record_count = 0
-        self._load_more_button = None
-        if not self._record_results:
-            text = "Ничего не найдено" if has_query else "Пока нет сохранённых записей"
-            ctk.CTkLabel(self.records_field, text=text, text_color="gray60").grid(
-                row=0, column=0, padx=15, pady=30
-            )
-            return
-        self._append_record_batch()
+        table = self.records_table
+        selected = table.selection()
+        query = self.search_records_input.get().strip()
+        records = self.password_manager_app.get_records(query)
+        count = len(records)
+        if query:
+            text = f"Найдено: {count} из {self.password_manager_app.record_count}"
+        else:
+            text = f"Всего записей: {count}" if count else "Пока нет сохранённых записей"
+        self.records_count_label.configure(text=text)
+
+        table.delete(*table.get_children())
+        for record in records:
+            table.insert("", "end", iid=record.id, values=(record.record_name, record.service_name, record.login))
+        if selected and table.exists(selected[0]):
+            table.selection_set(selected[0])
+            table.focus(selected[0])
+            table.see(selected[0])
+        self._update_record_actions()
 
     def _schedule_records_refresh(self, _event=None) -> None:
         self._cancel_search_refresh()
@@ -490,88 +522,40 @@ class Ui(ctk.CTk):
             self.after_cancel(self._search_job)
             self._search_job = None
 
-    def _append_record_batch(self) -> None:
-        if self._record_render_job is not None or self.password_manager_app.is_locked:
-            return
-        if self._load_more_button is not None and self._load_more_button.winfo_exists():
-            self._load_more_button.destroy()
-        self._load_more_button = None
+    def _selected_record(self) -> PasswordRecord | None:
+        if self.password_manager_app.is_locked:
+            return None
+        selected = self.records_table.selection()
+        if selected:
+            with suppress(ValidationError):
+                return self.password_manager_app.get_record(selected[0])
+        return None
 
-        end = min(self._rendered_record_count + RECORDS_BATCH_SIZE, len(self._record_results))
-        self._record_render_job = self.after(1, self._render_record_chunk, end)
+    def _update_record_actions(self, _event=None) -> None:
+        record = self._selected_record()
+        for action, enabled in (
+            ("open", record is not None),
+            ("login", bool(record and record.login)),
+            ("password", bool(record and record.password)),
+        ):
+            self._record_buttons[action].configure(state="normal" if enabled else "disabled")
 
-    def _cancel_record_render(self) -> None:
-        if self._record_render_job is not None:
-            self.after_cancel(self._record_render_job)
-            self._record_render_job = None
+    def _copy_selected_field(self, field: str, label: str) -> None:
+        record = self._selected_record()
+        if record:
+            value = getattr(record, field)
+            if value:
+                self.copy_to_clipboard(value, label)
 
-    def _render_record_chunk(self, batch_end: int) -> None:
-        self._record_render_job = None
-        start = self._rendered_record_count
-        end = min(start + RECORDS_PER_RENDER_TICK, batch_end)
-        for row, record in enumerate(self._record_results[start:end], start=start):
-            self._create_record_card(row, record)
-        self._rendered_record_count = end
+    def _open_selected_record(self, _event=None) -> None:
+        record = self._selected_record()
+        if record:
+            self.open_record(record)
 
-        if end < batch_end:
-            # Yield to Tk so it can paint and process input between chunks.
-            self._record_render_job = self.after(RECORD_RENDER_INTERVAL_MS, self._render_record_chunk, batch_end)
-            return
-
-        if end < len(self._record_results):
-            self._load_more_button = ctk.CTkButton(
-                self.records_field,
-                text=f"Показать ещё  ·  {end} из {len(self._record_results)}",
-                command=self._append_record_batch,
-                height=30,
-                border_width=1,
-                **OUTLINE_BUTTON_STYLE,
-            )
-            self._load_more_button.grid(row=end, column=0, padx=2, pady=5, sticky="ew")
-
-    def _create_record_card(self, row: int, record: PasswordRecord) -> None:
-        card = ctk.CTkFrame(self.records_field, border_width=1)
-        card.grid(row=row, column=0, padx=2, pady=2, sticky="ew")
-        card.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(card, text=record.record_name, font=self._record_name_font, height=22).grid(
-            row=0, column=0, padx=10, pady=(5, 0), sticky="w"
-        )
-        details = "  •  ".join(value for value in (record.service_name, record.login) if value)
-        ctk.CTkLabel(card, text=details or "Поля не заполнены", text_color="gray60", height=22).grid(
-            row=1, column=0, padx=10, pady=(0, 3), sticky="w"
-        )
-
-        actions = ctk.CTkFrame(card, fg_color="transparent")
-        actions.grid(row=2, column=0, padx=8, pady=(0, 5), sticky="ew")
-        for column in range(3):
-            actions.grid_columnconfigure(column, weight=1, uniform="record-actions")
-        ctk.CTkButton(
-            actions,
-            text="Копировать логин",
-            command=lambda item=record: self.copy_to_clipboard(item.login, "Логин"),
-            state="normal" if record.login else "disabled",
-            height=28,
-            font=self._record_action_font,
-            border_width=1,
-            **OUTLINE_BUTTON_STYLE,
-        ).grid(row=0, column=0, padx=(0, 3), sticky="ew")
-        ctk.CTkButton(
-            actions,
-            text="Копировать пароль",
-            command=lambda item=record: self.copy_to_clipboard(item.password, "Пароль"),
-            state="normal" if record.password else "disabled",
-            height=28,
-            font=self._record_action_font,
-            border_width=1,
-            **OUTLINE_BUTTON_STYLE,
-        ).grid(row=0, column=1, padx=3, sticky="ew")
-        ctk.CTkButton(
-            actions,
-            text="Открыть",
-            command=lambda item=record: self.open_record(item),
-            height=28,
-            font=self._record_action_font,
-        ).grid(row=0, column=2, padx=(3, 0), sticky="ew")
+    def _open_clicked_record(self, event) -> None:
+        if self.records_table.identify_region(event.x, event.y) == "cell":
+            self.records_table.selection_set(self.records_table.identify_row(event.y))
+            self._open_selected_record()
 
     def open_record(self, record) -> None:
         self._close_record_window()
@@ -904,6 +888,7 @@ class Ui(ctk.CTk):
             messagebox.showerror("Настройки", "Не удалось сохранить оформление", parent=self)
             return
         ctk.set_appearance_mode(theme)
+        self._style_records_table()
 
     def change_auto_lock(self, value: str) -> None:
         try:
@@ -941,7 +926,6 @@ class Ui(ctk.CTk):
         self.record_window = None
 
     def _clear_root(self) -> None:
-        self._cancel_record_render()
         self._update_button = None
         for child in self.winfo_children():
             child.destroy()

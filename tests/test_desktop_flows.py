@@ -129,30 +129,47 @@ class DesktopRecoveryTests(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, "Окно не показало результат проверки")
             time.sleep(0.01)
 
-    def test_record_rendering_respects_search_pagination_and_lock(self):
+    def test_records_table_filters_and_preserves_selection_until_lock(self):
         records = [replace(make_record(), id=str(index), record_name=f"Entry {index}") for index in range(25)]
         self.app.store.create(MASTER_PASSWORD, records)
         self.app.unlock(MASTER_PASSWORD)
         self.ui.create_main_ui()
-        self.assertEqual(0, self.ui._rendered_record_count)
+        table = self.ui.records_table
+        self.assertEqual(25, len(table.get_children()))
+        self.assertEqual("disabled", self._button("Открыть").cget("state"))
 
         self.ui.search_records_input.insert(0, "Entry 24")
-        self.ui.refresh_records()
-        self._wait_for_ui(lambda: self.ui._rendered_record_count == 1)
-        self.assertEqual(["24"], [record.id for record in self.ui._record_results])
-        self.assertEqual(1, len(self.ui.records_field.winfo_children()))
+        self.ui._schedule_records_refresh()
+        self._wait_for_ui(lambda: table.get_children() == ("24",))
+        self.assertEqual("Найдено: 1 из 25", self.ui.records_count_label.cget("text"))
+        self.assertEqual(tuple(table.item("24", "values")), (
+            records[24].record_name, records[24].service_name, records[24].login,
+        ))
+        table.selection_set("24")
+        self._wait_for_ui(lambda: self._button("Открыть").cget("state") == "normal")
+
+        with (
+            patch.object(self.ui, "open_record") as open_record,
+            patch.object(self.ui, "copy_to_clipboard") as copy,
+        ):
+            self._button("Открыть").invoke()
+            self.assertEqual("24", open_record.call_args.args[0].id)
+            self._button("Копировать логин").invoke()
+            self._button("Копировать пароль").invoke()
+            self.assertEqual(
+                [(records[24].login, "Логин"), (records[24].password, "Пароль")],
+                [call.args for call in copy.call_args_list],
+            )
 
         self.ui.clear_search()
-        self._wait_for_ui(lambda: self.ui._load_more_button is not None)
-        self.assertEqual(20, self.ui._rendered_record_count)
-        self.ui._load_more_button.invoke()
-        self._wait_for_ui(lambda: self.ui._rendered_record_count == 25)
+        self.assertEqual(25, len(table.get_children()))
+        self.assertEqual(("24",), table.selection())
 
-        self.ui.refresh_records()
+        self.ui._schedule_records_refresh()
         self.ui.lock_now()
         self.ui.update()
-        self.assertIsNone(self.ui._record_render_job)
-        self.assertEqual(0, self.ui._rendered_record_count)
+        self.assertIsNone(self.ui._search_job)
+        self.assertFalse(table.winfo_exists())
         self._button("Разблокировать")
 
     def test_update_check_offers_a_new_release_before_opening_the_browser(self):

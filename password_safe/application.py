@@ -131,6 +131,11 @@ class PasswordSafe:
             record.password = record.note = ""
         self._records.clear()
 
+    @property
+    def record_count(self) -> int:
+        self._require_unlocked()
+        return len(self._records)
+
     def get_records(self, query: str = "") -> list[PasswordRecord]:
         self._require_unlocked()
         normalized = query.strip().casefold()
