@@ -3,6 +3,7 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -127,6 +128,32 @@ class DesktopRecoveryTests(unittest.TestCase):
             self.ui.update()
             self.assertLess(time.monotonic(), deadline, "Окно не показало результат проверки")
             time.sleep(0.01)
+
+    def test_record_rendering_respects_search_pagination_and_lock(self):
+        records = [replace(make_record(), id=str(index), record_name=f"Entry {index}") for index in range(25)]
+        self.app.store.create(MASTER_PASSWORD, records)
+        self.app.unlock(MASTER_PASSWORD)
+        self.ui.create_main_ui()
+        self.assertEqual(0, self.ui._rendered_record_count)
+
+        self.ui.search_records_input.insert(0, "Entry 24")
+        self.ui.refresh_records()
+        self._wait_for_ui(lambda: self.ui._rendered_record_count == 1)
+        self.assertEqual(["24"], [record.id for record in self.ui._record_results])
+        self.assertEqual(1, len(self.ui.records_field.winfo_children()))
+
+        self.ui.clear_search()
+        self._wait_for_ui(lambda: self.ui._load_more_button is not None)
+        self.assertEqual(20, self.ui._rendered_record_count)
+        self.ui._load_more_button.invoke()
+        self._wait_for_ui(lambda: self.ui._rendered_record_count == 25)
+
+        self.ui.refresh_records()
+        self.ui.lock_now()
+        self.ui.update()
+        self.assertIsNone(self.ui._record_render_job)
+        self.assertEqual(0, self.ui._rendered_record_count)
+        self._button("Разблокировать")
 
     def test_update_check_offers_a_new_release_before_opening_the_browser(self):
         button = self._open_settings()

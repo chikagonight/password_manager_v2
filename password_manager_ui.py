@@ -27,6 +27,8 @@ from utils.tk_clipboard import protect_password_entry
 configure_stable_windows_dpi()
 
 RECORDS_BATCH_SIZE = 20
+RECORDS_PER_RENDER_TICK = 2
+RECORD_RENDER_INTERVAL_MS = 16
 SEARCH_DEBOUNCE_MS = 180
 OUTLINE_BUTTON_STYLE = {
     "fg_color": "transparent",
@@ -67,6 +69,7 @@ class Ui(ctk.CTk):
         self._clipboard_job: str | None = None
         self._status_job: str | None = None
         self._search_job: str | None = None
+        self._record_render_job: str | None = None
         self._clipboard: PasswordClipboard | None = None
         self._record_results: list[PasswordRecord] = []
         self._rendered_record_count = 0
@@ -453,6 +456,7 @@ class Ui(ctk.CTk):
         if self.password_manager_app.is_locked or not hasattr(self, "records_field"):
             return
         self._cancel_search_refresh()
+        self._cancel_record_render()
         for child in self.records_field.winfo_children():
             child.destroy()
         query = self.search_records_input.get() if hasattr(self, "search_records_input") else ""
@@ -487,17 +491,32 @@ class Ui(ctk.CTk):
             self._search_job = None
 
     def _append_record_batch(self) -> None:
-        if self.password_manager_app.is_locked or not hasattr(self, "records_field"):
+        if self._record_render_job is not None or self.password_manager_app.is_locked:
             return
         if self._load_more_button is not None and self._load_more_button.winfo_exists():
             self._load_more_button.destroy()
         self._load_more_button = None
 
+        end = min(self._rendered_record_count + RECORDS_BATCH_SIZE, len(self._record_results))
+        self._record_render_job = self.after(1, self._render_record_chunk, end)
+
+    def _cancel_record_render(self) -> None:
+        if self._record_render_job is not None:
+            self.after_cancel(self._record_render_job)
+            self._record_render_job = None
+
+    def _render_record_chunk(self, batch_end: int) -> None:
+        self._record_render_job = None
         start = self._rendered_record_count
-        end = min(start + RECORDS_BATCH_SIZE, len(self._record_results))
+        end = min(start + RECORDS_PER_RENDER_TICK, batch_end)
         for row, record in enumerate(self._record_results[start:end], start=start):
             self._create_record_card(row, record)
         self._rendered_record_count = end
+
+        if end < batch_end:
+            # Yield to Tk so it can paint and process input between chunks.
+            self._record_render_job = self.after(RECORD_RENDER_INTERVAL_MS, self._render_record_chunk, batch_end)
+            return
 
         if end < len(self._record_results):
             self._load_more_button = ctk.CTkButton(
@@ -922,6 +941,7 @@ class Ui(ctk.CTk):
         self.record_window = None
 
     def _clear_root(self) -> None:
+        self._cancel_record_render()
         self._update_button = None
         for child in self.winfo_children():
             child.destroy()
