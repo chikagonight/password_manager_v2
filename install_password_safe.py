@@ -6,10 +6,14 @@ import subprocess
 import sys
 import tempfile
 import tkinter as tk
+from collections.abc import Callable
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from constants import APP_NAME, LEGACY_APP_NAME, default_data_dir
+from password_safe.updates import UpdateError
+from utils.desktop_update import UPDATE_ARGUMENT, executable_revision, restart, validate_target, wait_for_parent
+from utils.vault_file_lock import FileLockBusy, vault_file_lock
 
 EXECUTABLE_NAME = f"{APP_NAME}.exe"
 INSTALL_MARKER = ".passwordSafe-install"
@@ -53,7 +57,9 @@ def validate_install_dir(value: str) -> Path:
     return destination
 
 
-def install_payload(payload_dir: Path, destination: Path) -> Path:
+def install_payload(
+    payload_dir: Path, destination: Path, *, activate: Callable[[Path], None] | None = None,
+) -> Path:
     payload = Path(payload_dir).resolve()
     target = Path(destination).resolve(strict=False)
     source_executable = payload / EXECUTABLE_NAME
@@ -91,9 +97,13 @@ def install_payload(payload_dir: Path, destination: Path) -> Path:
             target.rename(previous)
         try:
             prepared.rename(target)
-        except OSError:
+            if activate is not None:
+                activate(target / EXECUTABLE_NAME)
+        except (OSError, UpdateError):
             if previous.exists():
                 try:
+                    if target.exists():
+                        target.rename(prepared)
                     previous.rename(target)
                 except OSError as exc:
                     preserve_previous = True
@@ -214,6 +224,19 @@ class InstallerUi(tk.Tk):
 
 
 def main() -> None:
+    if getattr(sys, "frozen", False) and len(sys.argv) == 5 and sys.argv[1] == UPDATE_ARGUMENT:
+        _, _, parent, path, revision = sys.argv
+        try:
+            target = validate_install_dir(path)
+            wait_for_parent(int(parent))
+            with vault_file_lock(target.parent / f".{target.name}-updater"):
+                validate_target(target)
+                if executable_revision(target / EXECUTABLE_NAME) != revision:
+                    raise UpdateError("Приложение уже изменилось. Повторите проверку обновлений.")
+                install_payload(bundled_payload_dir(), target, activate=restart)
+        except (InstallerError, UpdateError, OSError, ValueError, FileLockBusy) as exc:
+            messagebox.showerror("Не удалось обновить passwordSafe", str(exc) or "Обновление уже выполняется.")
+        return
     InstallerUi().mainloop()
 
 

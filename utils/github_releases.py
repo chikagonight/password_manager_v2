@@ -1,6 +1,7 @@
 """Read stable release metadata without credentials or downloading executables."""
 
 import json
+import re
 from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.parse import quote
@@ -51,13 +52,20 @@ class GitHubReleases:
             or not isinstance(assets := data.get("assets"), list)
         ):
             raise UpdateError(invalid_response)
-        has_installer = any(
-            isinstance(asset, dict)
+        uploaded = [
+            asset for asset in assets
+            if isinstance(asset, dict)
             and asset.get("name") == self._asset_name
             and asset.get("state") == "uploaded"
             and type(size := asset.get("size")) is int
             and size > 0
-            for asset in assets
-        )
+        ]
+        if len(uploaded) > 1:
+            raise UpdateError(invalid_response)
+        digest = uploaded[0].get("digest") if uploaded else None
+        sha256 = digest[7:] if isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) else None
         # The use case checks the tag's numeric format before the GUI receives this link.
-        return Release(tag, f"{RELEASES_URL}/tag/{quote(tag, safe='', errors='replace')}", has_installer)
+        return Release(
+            tag, f"{RELEASES_URL}/tag/{quote(tag, safe='', errors='replace')}",
+            bool(uploaded), sha256,
+        )

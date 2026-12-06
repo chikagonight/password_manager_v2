@@ -18,9 +18,10 @@ class Release:
     tag: str
     page_url: str
     has_installer: bool
+    sha256: str | None = None
 
 
-def _version_key(value: str) -> tuple[int, int, int]:
+def version_key(value: str) -> tuple[int, int, int]:
     match = VERSION_PATTERN.fullmatch(value)
     if not match:
         raise UpdateError("Не удалось распознать версию. Ожидается формат vMAJOR.MINOR.PATCH.")
@@ -35,7 +36,7 @@ class UpdateChecker:
 
     def check(self) -> Release | None:
         release = self._latest_release()
-        if _version_key(release.tag) <= _version_key(self._current_version):
+        if version_key(release.tag) <= version_key(self._current_version):
             return None
         if not release.has_installer:
             raise UpdateError(f"В новом релизе нет файла установки {self._asset_name}.")

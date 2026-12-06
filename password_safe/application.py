@@ -23,10 +23,31 @@ from password_safe.ports import (
     PasswordChangeResult,
     ProgressCallback,
     SettingsPort,
+    UpdateDownloadPort,
+    UpdateInstallPort,
     VaultError,
     VaultLockedError,
     VaultPort,
 )
+from password_safe.updates import Release, UpdateError, version_key
+
+
+class InstallUpdate:
+    def __init__(self, current_version: str, download: UpdateDownloadPort, installer: UpdateInstallPort):
+        self._current_version = current_version
+        self._download = download
+        self._installer = installer
+
+    def run(self, release: Release, progress: ProgressCallback) -> None:
+        if version_key(release.tag) <= version_key(self._current_version):
+            raise UpdateError("Можно установить только более новую версию.")
+        if not release.has_installer or not release.sha256:
+            raise UpdateError("В метаданных сборки отсутствует контрольная сумма SHA-256.")
+        with self._download.workspace() as workspace:
+            artifact = workspace / "download"
+            self._download.download(release.tag, release.sha256, artifact, progress)
+            progress(0, 0, "Подготовка установки…")
+            self._installer.schedule(artifact)
 
 
 class PasswordSafe:

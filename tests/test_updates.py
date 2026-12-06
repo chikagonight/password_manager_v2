@@ -71,6 +71,16 @@ class GitHubReleasesTests(unittest.TestCase):
         self.assertIsNone(request.get_header("Authorization"))
         self.assertGreater(self.open.call_args.kwargs["timeout"], 0)
 
+    def test_digest_is_read_only_from_the_uploaded_platform_asset(self):
+        self.release["assets"].append({
+            "name": "passwordSafe-linux-x86_64.tar.gz", "state": "uploaded", "size": 20,
+            "digest": "sha256:" + "b" * 64,
+        })
+        for value, expected in ((None, None), ("invalid", None), ("sha256:" + "a" * 64, "a" * 64)):
+            self.release["assets"][0]["digest"] = value
+            self.serve(json.dumps(self.release).encode())
+            self.assertEqual(expected, self.source.latest_release().sha256)
+
     def test_ignores_unfinished_or_incompatible_assets(self):
         self.release["assets"] = [
             {"name": "passwordSafe-Setup.exe", "state": "new", "size": 100},

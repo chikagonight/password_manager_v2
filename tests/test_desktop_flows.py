@@ -172,6 +172,29 @@ class DesktopRecoveryTests(unittest.TestCase):
         self.assertFalse(table.winfo_exists())
         self._button("Разблокировать")
 
+    def test_update_with_digest_is_prepared_while_vault_is_locked(self):
+        button = self._open_settings()
+        release_url = f"{self.releases_url}/tag/v999.0.0"
+        self.release_source.return_value = Release("v999.0.0", release_url, True, "a" * 64)
+
+        def prepare(release, progress):
+            self.assertEqual("v999.0.0", release.tag)
+            self.assertTrue(self.app.is_locked)
+            progress(1, 2, "Загрузка")
+            raise UpdateError("Контрольная сумма SHA-256 не совпадает")
+
+        self.ui._install_update = prepare
+        with (
+            patch("password_manager_ui.messagebox.askyesno", return_value=True),
+            patch("password_manager_ui.messagebox.showerror") as error,
+        ):
+            button.invoke()
+            self._wait_for_ui(lambda: error.called)
+        self.assertEqual("Контрольная сумма SHA-256 не совпадает", error.call_args.args[1])
+        self.assertFalse(self.ui._installing_update)
+        self._button("Разблокировать")
+        self.open_browser.assert_not_called()
+
     def test_update_check_offers_a_new_release_before_opening_the_browser(self):
         button = self._open_settings()
         release_url = f"{self.releases_url}/tag/v999.0.0"

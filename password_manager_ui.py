@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 from collections.abc import Callable
@@ -17,8 +18,15 @@ from password_safe.domain import (
     MIN_GENERATED_PASSWORD_LENGTH,
     MIN_MASTER_PASSWORD_LENGTH,
 )
-from password_safe.ports import ImportRecordsError, MigrationIncomplete, PasswordClipboard, ValidationError, VaultError
-from password_safe.updates import SETUP_FILENAME, Release, UpdateError
+from password_safe.ports import (
+    ImportRecordsError,
+    MigrationIncomplete,
+    PasswordClipboard,
+    ProgressCallback,
+    ValidationError,
+    VaultError,
+)
+from password_safe.updates import LINUX_FILENAME, SETUP_FILENAME, Release, UpdateError
 from password_safe.version import APP_VERSION
 from record_window import RecordWindow
 from ui_compat import configure_linux_scaling, configure_stable_windows_dpi
@@ -42,12 +50,17 @@ class Ui(ctk.CTk):
         clipboard_factory: Callable[[Ui], PasswordClipboard] | None = None,
         check_updates: Callable[[], Release | None] | None = None,
         releases_url: str = "",
+        install_update: Callable[[Release, ProgressCallback], None] | None = None,
+        update_asset_name: str = SETUP_FILENAME,
     ):
         self.password_manager_app = password_manager_app
         self._data_dir = data_dir
         self._clipboard_factory = clipboard_factory
         self._check_updates = check_updates
         self._releases_url = releases_url
+        self._install_update = install_update
+        self._update_asset_name = update_asset_name
+        self._installing_update = False
         ctk.set_default_color_theme("dark-blue")
         ctk.set_appearance_mode(str(self.password_manager_app.settings["theme"]))
         linux_dpi = configure_linux_scaling()
@@ -472,18 +485,85 @@ class Ui(ctk.CTk):
             url = self._releases_url
             text = f"{result}\n\nОткрыть список релизов в браузере?"
         else:
+            version = f"Доступна версия {result.tag}. У вас установлена {APP_VERSION}."
+            if self._install_update is not None and result.sha256:
+                if messagebox.askyesno(
+                    title, f"{version}\n\nСкачать, проверить и установить обновление? "
+                    "Приложение заблокируется и перезапустится после установки.", parent=self,
+                ):
+                    self._download_update(result)
+                return
             url = result.page_url
-            text = (
-                f"Доступна версия {result.tag}. У вас установлена {APP_VERSION}.\n\n"
-                f"Скачайте {SETUP_FILENAME} со страницы релиза, закройте passwordSafe "
-                "и запустите установщик. При установке выберите текущую папку приложения.\n\n"
-                "Открыть страницу релиза в браузере?"
-            )
+            if self._update_asset_name == LINUX_FILENAME:
+                instruction = (
+                    f"Скачайте {LINUX_FILENAME}, закройте passwordSafe и распакуйте архив в новую папку."
+                )
+            else:
+                instruction = (
+                    f"Скачайте {SETUP_FILENAME}, закройте passwordSafe и запустите установщик. "
+                    "Выберите текущую папку приложения."
+                )
+            text = f"{version}\n\n{instruction}\n\nОткрыть страницу релиза в браузере?"
         if url and messagebox.askyesno(title, text, parent=self):
             try:
                 self.password_manager_app.open_url(url)
             except ValidationError as exc:
                 messagebox.showerror(title, str(exc), parent=self)
+
+    def _download_update(self, release: Release) -> None:
+        install = self._install_update
+        if install is None or self._installing_update or self._import_running:
+            return
+        self.lock_now()
+        self._installing_update = True
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("Обновление passwordSafe")
+        dialog.transient(self)
+        dialog.grab_set()
+        dialog.protocol("WM_DELETE_WINDOW", lambda: None)
+        status = ctk.CTkLabel(dialog, text="Подключение к GitHub…", width=340)
+        status.pack(padx=18, pady=(16, 8))
+        bar = ctk.CTkProgressBar(dialog, mode="indeterminate")
+        bar.pack(fill="x", padx=18, pady=(0, 16))
+        bar.start()
+        events: queue.Queue[tuple[int, int, str] | Exception | None] = queue.Queue()
+
+        def worker() -> None:
+            try:
+                install(release, lambda current, total, phase: events.put((current, total, phase)))
+            except UpdateError as exc:
+                events.put(exc)
+            except Exception:
+                logging.exception("Could not stage the application update.")
+                events.put(UpdateError("Не удалось подготовить установку. Проверьте доступ к папке приложения."))
+            else:
+                events.put(None)
+
+        def poll() -> None:
+            while not events.empty():
+                event = events.get_nowait()
+                if event is None or isinstance(event, Exception):
+                    bar.stop()
+                    dialog.destroy()
+                    self._installing_update = False
+                    if event is None:
+                        self.on_close()
+                    else:
+                        messagebox.showerror("Не удалось обновить", str(event), parent=self)
+                    return
+                current, total, phase = event
+                status.configure(text=f"{phase}: {current * 100 // total}%" if total else phase)
+                if total:
+                    bar.stop()
+                    bar.configure(mode="determinate")
+                    bar.set(current / total)
+                elif bar.cget("mode") != "indeterminate":
+                    bar.configure(mode="indeterminate")
+                    bar.start()
+            self.after(80, poll)
+
+        threading.Thread(target=worker, name="install-update", daemon=True).start()
+        self.after(80, poll)
 
     def refresh_records(self) -> None:
         if self.password_manager_app.is_locked or not hasattr(self, "records_table"):
@@ -931,6 +1011,8 @@ class Ui(ctk.CTk):
             child.destroy()
 
     def on_close(self) -> None:
+        if self._installing_update:
+            return
         if self._import_running:
             messagebox.showinfo("Импорт выполняется", "Дождитесь завершения импорта.", parent=self)
             return
