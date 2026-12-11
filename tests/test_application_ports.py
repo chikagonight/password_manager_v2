@@ -20,6 +20,7 @@ class ApplicationPortsTests(unittest.TestCase):
             legacy=Mock(spec=LegacyRecordsPort),
             migration_backup=Path("unused.pm2"),
             csv_reader=Mock(),
+            csv_writer=Mock(),
             browser=Mock(),
             generator=Mock(),
         )

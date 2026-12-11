@@ -5,6 +5,7 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from tkinter import TclError
 from unittest.mock import Mock, patch
 
 from password_manager_app import PasswordManagerApp
@@ -12,6 +13,7 @@ from password_manager_ui import Ui
 from password_safe.ports import PasswordChangeResult
 from password_safe.updates import Release, UpdateChecker, UpdateError
 from password_safe.version import APP_VERSION
+from record_window import RecordWindow
 from tests.test_vault_store import MASTER_PASSWORD, make_record
 from utils.vault_store import VaultStore
 
@@ -128,6 +130,58 @@ class DesktopRecoveryTests(unittest.TestCase):
             self.ui.update()
             self.assertLess(time.monotonic(), deadline, "Окно не показало результат проверки")
             time.sleep(0.01)
+
+    def test_csv_export_requires_confirmation_and_destination(self):
+        self._open_settings()
+        destination = self.backup.with_name("export.csv")
+        export_button = self._button("Экспортировать CSV")
+        with (
+            patch("password_manager_ui.messagebox.askyesno", side_effect=[False, True, True]),
+            patch("password_manager_ui.filedialog.asksaveasfilename", side_effect=["", str(destination)]) as save,
+            patch("password_manager_ui.messagebox.showinfo") as info,
+        ):
+            export_button.invoke()
+            save.assert_not_called()
+            export_button.invoke()
+            self.assertFalse(destination.exists())
+            export_button.invoke()
+
+        self.assertTrue(destination.is_file())
+        info.assert_called_once()
+
+    def test_record_dialog_builds_fields_before_requesting_modal_grab(self):
+        self._open_settings()
+        self.ui.tabviews.set("Пароли")
+        self.ui.deiconify()
+        record = self.app.get_records()[0]
+        self.ui.records_table.selection_set(record.id)
+        open_button = self._button("Открыть")
+        self._wait_for_ui(lambda: open_button.cget("state") == "normal")
+        grab_set = RecordWindow.grab_set
+
+        for grab_fails in (False, True):
+            with self.subTest(grab_fails=grab_fails):
+                def grab(window, *, fail=grab_fails):
+                    self.assertTrue(window.winfo_viewable())
+                    self.assertEqual(record.record_name, window.record_name.get())
+                    if fail:
+                        raise TclError("grab failed: window not viewable")
+                    grab_set(window)
+
+                with (
+                    patch.object(RecordWindow, "grab_set", autospec=True, side_effect=grab) as request_grab,
+                    patch.object(self.ui, "report_callback_exception") as callback_error,
+                ):
+                    open_button.invoke()
+                    self._wait_for_ui(lambda: request_grab.called)
+
+                request_grab.assert_called_once()
+                callback_error.assert_not_called()
+                window = self.ui.record_window
+                self.assertTrue(window.winfo_viewable())
+                self.assertEqual(record.record_name, window.record_name.get())
+                self.assertIs(self.ui.grab_current(), None if grab_fails else window)
+                window.close()
 
     def test_records_table_filters_and_preserves_selection_until_lock(self):
         records = [replace(make_record(), id=str(index), record_name=f"Entry {index}") for index in range(25)]

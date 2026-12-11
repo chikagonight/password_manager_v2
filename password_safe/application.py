@@ -16,6 +16,8 @@ from password_safe.domain import (
 )
 from password_safe.ports import (
     CsvImportData,
+    CsvWriter,
+    ExportRecordsError,
     ImportRecordsError,
     LegacyRecordsPort,
     LegacySnapshot,
@@ -54,6 +56,7 @@ class PasswordSafe:
     def __init__(
         self, *, vault: VaultPort, settings: SettingsPort, legacy: LegacyRecordsPort, migration_backup: Path,
         csv_reader: Callable[[Path, ProgressCallback | None], CsvImportData],
+        csv_writer: CsvWriter,
         browser: Callable[[str], None], generator: Callable[[int | str], str | None],
     ):
         self._vault = vault
@@ -61,6 +64,7 @@ class PasswordSafe:
         self._legacy = legacy
         self._migration_backup = migration_backup
         self._read_csv = csv_reader
+        self._write_csv = csv_writer
         self._browser = browser
         self._generate = generator
         self.settings = settings.load()
@@ -252,6 +256,13 @@ class PasswordSafe:
             progress_callback(total, total, "Шифрование и сохранение")
         self._commit([*imported, *self._records])
         return len(imported)
+
+    def export_records_to_csv(self, destination: Path | str) -> int:
+        records = self.get_records()
+        if not records:
+            raise ExportRecordsError("В хранилище нет записей для экспорта")
+        self._write_csv(Path(destination), records)
+        return len(records)
 
     def export_encrypted_backup(self, destination: Path | str) -> Path:
         self._require_unlocked()

@@ -7,6 +7,7 @@ import os
 import sys
 import webbrowser
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 from constants import APP_DATA_DIR, LEGACY_RECORDS_FILE, SETTINGS_FILE, VAULT_BACKUP_FILE, VAULT_FILE
@@ -16,7 +17,7 @@ from password_safe.ports import ImportRecordsError as ImportRecordsError
 from password_safe.ports import ValidationError as ValidationError
 from password_safe.updates import LINUX_FILENAME, SETUP_FILENAME, UpdateChecker, UpdateError
 from password_safe.version import APP_VERSION
-from utils.browser_csv import BrowserCsvError, read_browser_csv
+from utils.browser_csv import BrowserCsvError, read_browser_csv, write_password_csv
 from utils.desktop_update import READY_ENV, UPDATE_ARGUMENT, DesktopUpdateInstaller, apply_linux_update
 from utils.github_releases import RELEASES_URL, GitHubReleases
 from utils.legacy_records import LegacyJsonRecords
@@ -60,6 +61,7 @@ class PasswordManagerApp(PasswordSafe):
             legacy=LegacyJsonRecords(candidates),
             migration_backup=self.data_dir / "backups" / "legacy-migration.pm2",
             csv_reader=_read_csv,
+            csv_writer=partial(write_password_csv, protected_paths=(self.store.path, self.store.backup_path)),
             browser=browser,
             generator=PasswordGenerator().generate,
         )

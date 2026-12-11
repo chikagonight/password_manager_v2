@@ -10,9 +10,14 @@ from models import PasswordRecord
 from password_safe.domain import ValidationError as ValidationError
 
 type ProgressCallback = Callable[[int, int, str], None]
+type CsvWriter = Callable[[Path, Iterable[PasswordRecord]], None]
 
 
 class ImportRecordsError(ValidationError):
+    pass
+
+
+class ExportRecordsError(ValidationError):
     pass
 
 

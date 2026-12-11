@@ -19,6 +19,7 @@ from password_safe.domain import (
     MIN_MASTER_PASSWORD_LENGTH,
 )
 from password_safe.ports import (
+    ExportRecordsError,
     ImportRecordsError,
     MigrationIncomplete,
     PasswordClipboard,
@@ -414,7 +415,10 @@ class Ui(ctk.CTk):
         )
 
         ctk.CTkButton(panel, text="Импортировать CSV", command=self.import_csv).grid(
-            row=2, column=0, columnspan=2, padx=10, pady=3, sticky="ew"
+            row=2, column=0, padx=(10, 5), pady=3, sticky="ew"
+        )
+        ctk.CTkButton(panel, text="Экспортировать CSV", command=self.export_csv).grid(
+            row=2, column=1, padx=(5, 10), pady=3, sticky="ew"
         )
         ctk.CTkButton(panel, text="Сохранить зашифрованную копию", command=self.export_backup).grid(
             row=3, column=0, columnspan=2, padx=10, pady=3, sticky="ew"
@@ -755,6 +759,32 @@ class Ui(ctk.CTk):
         ):
             return
         self._start_csv_import(path)
+
+    def export_csv(self) -> None:
+        title = "Экспорт паролей в CSV"
+        if not messagebox.askyesno(
+            title,
+            "Все записи, включая пароли и заметки, будут сохранены без шифрования. "
+            "Любой, у кого есть доступ к CSV-файлу, сможет их прочитать.\n\nПродолжить?",
+            default=messagebox.NO,
+            parent=self,
+        ):
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self,
+            title=title,
+            defaultextension=".csv",
+            initialfile="browser_passwords.csv",
+            filetypes=[("CSV", "*.csv")],
+        )
+        if not path:
+            return
+        try:
+            count = self.password_manager_app.export_records_to_csv(path)
+        except (ExportRecordsError, VaultError) as exc:
+            messagebox.showerror(title, str(exc), parent=self)
+            return
+        messagebox.showinfo(title, f"Экспортировано записей: {count}", parent=self)
 
     def show_csv_help(self) -> None:
         messagebox.showinfo(
