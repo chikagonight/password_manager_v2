@@ -48,10 +48,14 @@ class ExternalClient:
 
 
 class InstallUpdate:
-    def __init__(self, current_version: str, download: UpdateDownloadPort, installer: UpdateInstallPort):
+    def __init__(
+        self, current_version: str, download: UpdateDownloadPort, installer: UpdateInstallPort,
+        *, artifact_name: Callable[[str], str] | None = None,
+    ):
         self._current_version = current_version
         self._download = download
         self._installer = installer
+        self._artifact_name = artifact_name
 
     def run(self, release: Release, progress: ProgressCallback) -> None:
         if version_key(release.tag) <= version_key(self._current_version):
@@ -59,7 +63,7 @@ class InstallUpdate:
         if not release.has_installer or not release.sha256:
             raise UpdateError("В метаданных сборки отсутствует контрольная сумма SHA-256.")
         with self._download.workspace() as workspace:
-            artifact = workspace / "download"
+            artifact = workspace / (self._artifact_name(release.tag) if self._artifact_name else "download")
             self._download.download(release.tag, release.sha256, artifact, progress)
             progress(0, 0, "Подготовка установки…")
             self._installer.schedule(artifact)

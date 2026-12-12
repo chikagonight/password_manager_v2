@@ -2,7 +2,7 @@
 
 import hashlib
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from http.client import HTTPException
 from pathlib import Path
@@ -26,7 +26,7 @@ class ReleaseRedirects(HTTPRedirectHandler):
 
 
 class GitHubUpdateDownload:
-    def __init__(self, asset_name: str):
+    def __init__(self, asset_name: str | Callable[[str], str]):
         self._asset_name = asset_name
         self._opener = build_opener(ReleaseRedirects())
 
@@ -36,7 +36,8 @@ class GitHubUpdateDownload:
             yield Path(directory)
 
     def download(self, tag: str, sha256: str, destination: Path, progress: ProgressCallback) -> None:
-        url = f"{RELEASES_URL}/download/{quote(tag, safe='')}/{self._asset_name}"
+        asset_name = self._asset_name(tag) if callable(self._asset_name) else self._asset_name
+        url = f"{RELEASES_URL}/download/{quote(tag, safe='')}/{quote(asset_name, safe='')}"
         digest = hashlib.sha256()
         try:
             with self._open(url) as response, destination.open("xb") as file:

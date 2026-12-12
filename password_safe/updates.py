@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 SETUP_FILENAME = "passwordSafe-Setup.exe"
 LINUX_FILENAME = "passwordSafe-linux-x86_64.tar.gz"
+DEB_PACKAGE = "passwordsafe-chikagonight"
 VERSION_PATTERN = re.compile(r"v?(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
 
 

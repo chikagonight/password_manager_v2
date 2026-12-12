@@ -27,7 +27,7 @@ from password_safe.ports import (
     ValidationError,
     VaultError,
 )
-from password_safe.updates import LINUX_FILENAME, SETUP_FILENAME, Release, UpdateError
+from password_safe.updates import DEB_PACKAGE, LINUX_FILENAME, SETUP_FILENAME, Release, UpdateError
 from password_safe.version import APP_VERSION
 from record_window import RecordWindow
 from ui_compat import configure_linux_scaling, configure_stable_windows_dpi
@@ -552,9 +552,12 @@ class Ui(ctk.CTk):
         else:
             version = f"Доступна версия {result.tag}. У вас установлена {APP_VERSION}."
             if self._install_update is not None and result.sha256:
+                authorization = (
+                    " Ubuntu может запросить права администратора." if self._update_asset_name == DEB_PACKAGE else ""
+                )
                 if messagebox.askyesno(
                     title, f"{version}\n\nСкачать, проверить и установить обновление? "
-                    "Приложение заблокируется и перезапустится после установки.", parent=self,
+                    f"Приложение заблокируется и перезапустится после установки.{authorization}", parent=self,
                 ):
                     self._download_update(result)
                 return
@@ -563,6 +566,8 @@ class Ui(ctk.CTk):
                 instruction = (
                     f"Скачайте {LINUX_FILENAME}, закройте passwordSafe и распакуйте архив в новую папку."
                 )
+            elif self._update_asset_name == DEB_PACKAGE:
+                instruction = "Скачайте DEB для вашей версии Ubuntu и откройте его в системном установщике."
             else:
                 instruction = (
                     f"Скачайте {SETUP_FILENAME}, закройте passwordSafe и запустите установщик. "
@@ -617,6 +622,8 @@ class Ui(ctk.CTk):
                         messagebox.showerror("Не удалось обновить", str(event), parent=self)
                     return
                 current, total, phase = event
+                if phase == "Подготовка установки…" and self._update_asset_name == DEB_PACKAGE:
+                    phase = "Установка DEB. При запросе Ubuntu подтвердите права администратора."
                 status.configure(text=f"{phase}: {current * 100 // total}%" if total else phase)
                 if total:
                     bar.stop()

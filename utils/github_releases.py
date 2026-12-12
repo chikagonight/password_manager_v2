@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Callable
 from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.parse import quote
@@ -16,7 +17,7 @@ MAX_RESPONSE_BYTES = 2**20
 
 
 class GitHubReleases:
-    def __init__(self, *, asset_name: str = SETUP_FILENAME):
+    def __init__(self, *, asset_name: str | Callable[[str], str] = SETUP_FILENAME):
         self._asset_name = asset_name
 
     def latest_release(self) -> Release:
@@ -52,10 +53,11 @@ class GitHubReleases:
             or not isinstance(assets := data.get("assets"), list)
         ):
             raise UpdateError(invalid_response)
+        asset_name = self._asset_name(tag) if callable(self._asset_name) else self._asset_name
         uploaded = [
             asset for asset in assets
             if isinstance(asset, dict)
-            and asset.get("name") == self._asset_name
+            and asset.get("name") == asset_name
             and asset.get("state") == "uploaded"
             and type(size := asset.get("size")) is int
             and size > 0

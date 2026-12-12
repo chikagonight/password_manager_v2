@@ -1,3 +1,3 @@
 """Version shared by the application and the Python package metadata."""
 
-APP_VERSION = "1.1.6"
+APP_VERSION = "1.1.7"
