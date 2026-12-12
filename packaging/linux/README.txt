@@ -4,6 +4,14 @@ passwordSafe — Ubuntu 24.04 x86_64
 Запуск из терминала: ./passwordSafe/passwordSafe
 Python устанавливать не требуется. Нужен графический сеанс X11 либо Wayland с XWayland.
 
+Pegboard v0.6.0 в Google Chrome
+Разблокируйте passwordSafe и откройте «Настройки → Внешние приложения →
+Подключить Pegboard». Вставьте ID из chrome://extensions и нажмите
+«Зарегистрировать». Если Chrome запущен с --user-data-dir, укажите этот каталог.
+Включите «Локальный API», создайте ключ с разрешением «Разрешить чтение всех паролей»
+и вставьте его в настройки виджета. При первом подключении подтвердите
+разрешение Native Messaging в Chrome. После блокировки выдайте новый ключ.
+
 Хранилище: ~/.local/share/passwordSafe/vault.pm2
 Перенос из Windows: закройте приложение на обеих системах. Скопируйте
 vault.pm2 из %APPDATA%\passwordSafe\ в указанный каталог Linux.

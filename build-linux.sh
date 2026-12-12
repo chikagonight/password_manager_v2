@@ -25,6 +25,28 @@ if [[ "$status" != 124 ]] || [[ -s /work/smoke.log ]]; then
     printf 'Packaged GUI smoke test failed (status %s); see /work/smoke.log\n' "$status" >&2
     exit 1
 fi
+# The same executable must answer Chrome on stdout without a display or a vault.
+python - /work/dist/passwordSafe/passwordSafe /work/smoke-home <<'PY'
+import json
+import os
+import struct
+import subprocess
+import sys
+
+env = {**os.environ, "HOME": sys.argv[2], "PASSWORD_SAFE_DATA_DIR": sys.argv[2] + "/data"}
+env.pop("DISPLAY", None)
+env.pop("WAYLAND_DISPLAY", None)
+header = struct.Struct("=I")
+request = json.dumps({"requestId": 1, "operation": "list", "offset": 0, "limit": 1}).encode()
+host = subprocess.run(
+    [sys.argv[1], "chrome-extension://" + "a" * 32 + "/"],
+    input=header.pack(len(request)) + request, capture_output=True, check=True, timeout=10, env=env,
+)
+size, = header.unpack_from(host.stdout)
+assert size == len(host.stdout) - header.size
+assert json.loads(host.stdout[header.size:]) == {"ok": False, "error": "disconnected", "requestId": 1}
+assert not host.stderr
+PY
 tar -C /work/dist -czf /work/dist/passwordSafe-linux-x86_64.tar.gz passwordSafe
 (cd /work/dist && sha256sum passwordSafe-linux-x86_64.tar.gz > passwordSafe-linux-x86_64.tar.gz.sha256)
 printf 'Created /work/dist/passwordSafe-linux-x86_64.tar.gz\n'

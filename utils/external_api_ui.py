@@ -5,7 +5,7 @@ from tkinter import font, messagebox, ttk
 
 import customtkinter as ctk
 
-from password_safe.application import MAX_EXTERNAL_RECORDS, PasswordSafe
+from password_safe.application import MAX_EXTERNAL_RECORDS, PasswordSafe, RegisterPegboard
 from password_safe.ports import ValidationError, VaultError
 from utils.tk_clipboard import protect_password_entry
 
@@ -15,6 +15,7 @@ _TABLE_STYLE = "ExternalApi.Treeview"
 class ExternalApiWindow(ctk.CTkToplevel):
     def __init__(
         self, parent: ctk.CTk, app: PasswordSafe, endpoint: str, copy: Callable[[str, str], bool],
+        *, register_pegboard: RegisterPegboard | None = None,
     ):
         super().__init__(parent)
         self._app = app
@@ -32,7 +33,15 @@ class ExternalApiWindow(ctk.CTkToplevel):
         row_height = max(self.winfo_pixels("18p"), row_font.metrics("linespace") + self.winfo_pixels("4p"))
         style.configure(_TABLE_STYLE, rowheight=row_height)
 
-        ctk.CTkLabel(self, text=endpoint).grid(row=0, column=0, padx=12, pady=(8, 0), sticky="w")
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.grid(row=0, column=0, padx=12, pady=(8, 0), sticky="ew")
+        self._endpoint = ctk.CTkLabel(header)
+        self._endpoint.pack(side="left")
+        if register_pegboard is not None:
+            ctk.CTkButton(
+                header, text="Подключить Pegboard", command=lambda: self._open_pegboard(register_pegboard),
+            ).pack(side="right")
+        self._pegboard_window: PegboardWindow | None = None
         self._name = ctk.CTkEntry(self, placeholder_text="Название приложения")
         self._name.grid(row=1, column=0, padx=12, pady=5, sticky="ew")
         self._full_vault = ctk.CTkCheckBox(
@@ -44,7 +53,9 @@ class ExternalApiWindow(ctk.CTkToplevel):
         self._records = self._table(4, ("name", "login", "site"), ("Запись", "Логин", "Адрес"), "extended")
         for record_id, name, login, site in app.external_record_choices():
             self._records.insert("", "end", iid=record_id, values=(name, login, site))
-        ctk.CTkButton(self, text="Создать ключ", command=self._generate).grid(row=5, column=0, padx=12, pady=5, sticky="ew")
+        self._generate_button = ctk.CTkButton(self, text="Создать ключ", command=self._generate)
+        self._generate_button.grid(row=5, column=0, padx=12, pady=5, sticky="ew")
+        self.set_endpoint(endpoint)
         key_panel = ctk.CTkFrame(self, fg_color="transparent")
         key_panel.grid(row=6, column=0, padx=12, sticky="ew")
         key_panel.grid_columnconfigure(0, weight=1)
@@ -67,6 +78,16 @@ class ExternalApiWindow(ctk.CTkToplevel):
         )
         self._update_scope()
         self._refresh_clients()
+
+    def set_endpoint(self, endpoint: str) -> None:
+        self._endpoint.configure(text=endpoint or "Локальный API выключен")
+        self._generate_button.configure(state="normal" if endpoint else "disabled")
+
+    def _open_pegboard(self, use_case: RegisterPegboard) -> None:
+        if self._pegboard_window is not None and self._pegboard_window.winfo_exists():
+            self._pegboard_window.focus()
+            return
+        self._pegboard_window = PegboardWindow(self, use_case)
 
     def _table(self, row: int, columns: tuple[str, ...], titles: tuple[str, ...], mode: str) -> ttk.Treeview:
         panel = ctk.CTkFrame(self, fg_color="transparent")
@@ -130,3 +151,60 @@ class ExternalApiWindow(ctk.CTkToplevel):
             if self._key.get().startswith(f"{client_id}."):
                 self._show_key("")
         self._refresh_clients()
+
+
+class PegboardWindow(ctk.CTkToplevel):
+    def __init__(self, parent: ExternalApiWindow, use_case: RegisterPegboard):
+        super().__init__(parent)
+        self._use_case = use_case
+        self.title("Подключить Pegboard")
+        self.geometry("560x260")
+        self.minsize(480, 250)
+        self.transient(parent)
+        self.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(self, text="ID расширения из chrome://extensions").grid(row=0, column=0, padx=12, sticky="w")
+        self._extension_id = ctk.CTkEntry(self)
+        self._extension_id.grid(row=1, column=0, padx=12, pady=(0, 8), sticky="ew")
+        ctk.CTkLabel(self, text="Каталог данных Google Chrome").grid(row=2, column=0, padx=12, sticky="w")
+        self._profile = ctk.CTkEntry(self)
+        self._profile.insert(0, str(use_case.default_profile))
+        self._profile.grid(row=3, column=0, padx=12, sticky="ew")
+        ctk.CTkLabel(
+            self, text="Манифест будет создан в папке NativeMessagingHosts этого каталога.",
+            wraplength=450, justify="left",
+        ).grid(row=4, column=0, padx=12, pady=(4, 8), sticky="w")
+        ctk.CTkButton(self, text="Зарегистрировать", command=self._register_host).grid(
+            row=5, column=0, padx=12, pady=6, sticky="ew",
+        )
+        self._extension_id.focus_set()
+
+    def _register_host(self) -> None:
+        title = "Подключить Pegboard"
+        try:
+            plan = self._use_case.prepare(self._profile.get(), self._extension_id.get())
+            confirmed = False
+            if plan.current is not None and not plan.matches:
+                previous_path, previous_origins = plan.current
+                host, origin = plan.desired
+                confirmed = messagebox.askyesno(
+                    title, "Заменить существующую регистрацию?",
+                    detail=f"Манифест\n{plan.manifest}\n\n"
+                    f"Текущий хост\n{previous_path}\nРазрешения\n{previous_origins}\n\n"
+                    f"Новый хост\n{host}\nРазрешение\n{origin}", parent=self,
+                )
+                if not confirmed:
+                    return
+            changed = self._use_case.register(plan, replace_existing=confirmed)
+        except ValidationError as exc:
+            messagebox.showerror(title, str(exc), parent=self)
+            return
+        except (OSError, ValueError, RuntimeError):
+            messagebox.showerror(
+                title, "Не удалось прочитать или записать манифест. Проверьте путь и права доступа к каталогу Chrome.",
+                parent=self,
+            )
+            return
+        messagebox.showinfo(
+            title, "Хост зарегистрирован" if changed else "Уже зарегистрировано",
+            detail=f"{plan.desired[1]}\n{plan.manifest}", parent=self,
+        )

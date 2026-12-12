@@ -23,6 +23,9 @@ dev = [
 [project.gui-scripts]
 password-safe = "password_manager_app:main"
 
+[project.scripts]
+password-safe-pegboard-host = "utils.pegboard_native_host:main"
+
 [tool.setuptools]
 py-modules = [
     "constants",

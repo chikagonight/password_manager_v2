@@ -16,6 +16,7 @@ from password_safe.domain import (
     normalize_web_url,
     record_fields,
     validate_master_password,
+    validate_pegboard_extension_id,
     web_origin,
 )
 from password_safe.ports import (
@@ -27,6 +28,8 @@ from password_safe.ports import (
     LegacySnapshot,
     MigrationIncomplete,
     PasswordChangeResult,
+    PegboardRegistrationPlan,
+    PegboardRegistryPort,
     ProgressCallback,
     SettingsPort,
     UpdateDownloadPort,
@@ -39,6 +42,30 @@ from password_safe.updates import Release, UpdateError, version_key
 
 MAX_EXTERNAL_RECORDS = 32
 MAX_VAULT_PAGE_SIZE = 100
+
+
+class RegisterPegboard:
+    def __init__(self, registry: PegboardRegistryPort, default_profile: Path):
+        self._registry = registry
+        self.default_profile = default_profile
+
+    def prepare(self, chrome_data: str, extension_id: str) -> PegboardRegistrationPlan:
+        validate_pegboard_extension_id(extension_id)
+        try:
+            profile = Path(chrome_data).expanduser() if chrome_data else self.default_profile
+        except RuntimeError:
+            raise ValidationError("Не удалось определить домашний каталог в указанном пути.") from None
+        if not profile.is_absolute():
+            raise ValidationError("Укажите абсолютный путь к каталогу данных Chrome.")
+        return self._registry.inspect(profile, extension_id)
+
+    def register(self, plan: PegboardRegistrationPlan, *, replace_existing: bool = False) -> bool:
+        if plan.matches:
+            return False
+        if plan.revision is not None and not replace_existing:
+            raise ValidationError("Подтвердите замену существующей регистрации.")
+        self._registry.write(plan)
+        return True
 
 
 @dataclass(frozen=True, slots=True)

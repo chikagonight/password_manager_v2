@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 import webbrowser
 from collections.abc import Callable
@@ -11,7 +12,7 @@ from functools import partial
 from pathlib import Path
 
 from constants import APP_DATA_DIR, LEGACY_RECORDS_FILE, SETTINGS_FILE, VAULT_BACKUP_FILE, VAULT_FILE
-from password_safe.application import InstallUpdate, PasswordSafe
+from password_safe.application import InstallUpdate, PasswordSafe, RegisterPegboard
 from password_safe.ports import CsvImportData, PasswordClipboard, ProgressCallback
 from password_safe.ports import ImportRecordsError as ImportRecordsError
 from password_safe.ports import ValidationError as ValidationError
@@ -70,6 +71,17 @@ class PasswordManagerApp(PasswordSafe):
 
 
 def main() -> None:
+    frozen = getattr(sys, "frozen", False)
+    if (
+        sys.platform == "linux" and frozen and len(sys.argv) > 1
+        and re.fullmatch(r"chrome-extension://[a-p]{32}/", sys.argv[1])
+    ):
+        # Chrome supplies the caller's origin as the first argument to its native host.
+        from utils.pegboard_native_host import main as run_native_host
+
+        run_native_host()
+        return
+
     from tkinter import TclError, messagebox
 
     from password_manager_ui import Ui
@@ -103,7 +115,6 @@ def main() -> None:
 
         return TkClipboard(window)
 
-    frozen = getattr(sys, "frozen", False)
     executable = Path(sys.executable)
     deb = DebUpdateInstaller.detect(executable) if frozen and sys.platform == "linux" else None
     asset_label = DEB_PACKAGE if deb else (SETUP_FILENAME if os.name == "nt" else LINUX_FILENAME)
@@ -117,11 +128,19 @@ def main() -> None:
             APP_VERSION, GitHubUpdateDownload(asset_name), deb or DesktopUpdateInstaller(executable),
             artifact_name=deb.asset_name if deb else None,
         ).run
+    register_pegboard = None
+    if sys.platform == "linux":
+        from utils.chrome_native_messaging import ChromeNativeMessagingRegistry, default_chrome_data
+
+        host = executable if frozen else Path(sys.argv[0]).resolve().with_name("password-safe-pegboard-host")
+        if host.is_file():
+            register_pegboard = RegisterPegboard(ChromeNativeMessagingRegistry(host), default_chrome_data())
     window = Ui(
         app, data_dir=app.data_dir, clipboard_factory=clipboard_factory,
         check_updates=update_checker.check, install_update=install_update,
         releases_url=RELEASES_URL, update_asset_name=asset_label,
         local_api=LocalApiServer(app),
+        register_pegboard=register_pegboard,
     )
     if getattr(sys, "frozen", False) and (ready := os.environ.pop(READY_ENV, None)):
         def signal_ready() -> None:

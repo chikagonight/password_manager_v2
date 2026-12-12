@@ -12,7 +12,7 @@ import customtkinter as ctk
 
 from constants import APP_TITLE
 from models import PasswordRecord
-from password_safe.application import PasswordSafe
+from password_safe.application import PasswordSafe, RegisterPegboard
 from password_safe.domain import (
     MAX_GENERATED_PASSWORD_LENGTH,
     MIN_GENERATED_PASSWORD_LENGTH,
@@ -56,6 +56,7 @@ class Ui(ctk.CTk):
         install_update: Callable[[Release, ProgressCallback], None] | None = None,
         update_asset_name: str = SETUP_FILENAME,
         local_api: LocalApiServer | None = None,
+        register_pegboard: RegisterPegboard | None = None,
     ):
         self.password_manager_app = password_manager_app
         self._data_dir = data_dir
@@ -65,6 +66,7 @@ class Ui(ctk.CTk):
         self._install_update = install_update
         self._update_asset_name = update_asset_name
         self._local_api = local_api
+        self._register_pegboard = register_pegboard
         self._external_api_window: ExternalApiWindow | None = None
         self._installing_update = False
         ctk.set_default_color_theme("dark-blue")
@@ -493,16 +495,23 @@ class Ui(ctk.CTk):
         self._update_api_status()
 
     def _update_api_status(self, error: str = "") -> None:
+        endpoint = self._api_endpoint()
+        self._api_button.configure(state="normal" if endpoint or self._register_pegboard else "disabled")
+        self._api_status.configure(text=error or endpoint or "API выключен")
+        if self._external_api_window is not None and self._external_api_window.winfo_exists():
+            self._external_api_window.set_endpoint(endpoint)
+
+    def _api_endpoint(self) -> str:
         port = self._local_api.port
-        self._api_button.configure(state="normal" if port else "disabled")
-        self._api_status.configure(text=error or (f"https://{API_HOST}:{port}" if port else "API выключен"))
+        return f"https://{API_HOST}:{port}" if port else ""
 
     def _open_external_api_window(self) -> None:
         if self._external_api_window is not None and self._external_api_window.winfo_exists():
             self._external_api_window.focus()
             return
         self._external_api_window = ExternalApiWindow(
-            self, self.password_manager_app, f"https://{API_HOST}:{self._local_api.port}", self.copy_to_clipboard,
+            self, self.password_manager_app, self._api_endpoint(), self.copy_to_clipboard,
+            register_pegboard=self._register_pegboard,
         )
 
     def _stop_external_api(self) -> None:

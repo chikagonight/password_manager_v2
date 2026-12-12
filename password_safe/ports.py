@@ -13,6 +13,21 @@ type ProgressCallback = Callable[[int, int, str], None]
 type CsvWriter = Callable[[Path, Iterable[PasswordRecord]], None]
 
 
+@dataclass(frozen=True, slots=True)
+class PegboardRegistrationPlan:
+    manifest: Path
+    revision: bytes | None
+    current: tuple[str, str] | None
+    desired: tuple[str, str]
+    matches: bool
+
+
+class PegboardRegistryPort(Protocol):
+    def inspect(self, chrome_data: Path, extension_id: str) -> PegboardRegistrationPlan: ...
+
+    def write(self, plan: PegboardRegistrationPlan) -> None: ...
+
+
 class ImportRecordsError(ValidationError):
     pass
 

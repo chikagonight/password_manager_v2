@@ -1,5 +1,6 @@
 import os
 import ssl
+import sys
 import tempfile
 import threading
 import time
@@ -11,6 +12,7 @@ from unittest.mock import Mock, patch
 
 from password_manager_app import PasswordManagerApp
 from password_manager_ui import Ui
+from password_safe.application import RegisterPegboard
 from password_safe.ports import PasswordChangeResult
 from password_safe.updates import Release, UpdateChecker, UpdateError
 from password_safe.version import APP_VERSION
@@ -79,6 +81,38 @@ class DesktopRecoveryTests(unittest.TestCase):
         self.assertIsNone(api.port)
         self.assertFalse(window.winfo_exists())
         self.assertFalse(self.app.external_clients())
+
+    @unittest.skipUnless(sys.platform == "linux", "Google Chrome registration is Linux-only")
+    def test_pegboard_can_register_with_local_api_disabled(self):
+        from utils.chrome_native_messaging import ChromeNativeMessagingRegistry
+
+        profile = self.app.data_dir / "custom Chrome data"
+        registration = RegisterPegboard(ChromeNativeMessagingRegistry(Path(sys.executable)), profile)
+        self.ui._register_pegboard = registration
+        self.ui._local_api = LocalApiServer(self.app, port=0)
+        self.app.create_vault(MASTER_PASSWORD, MASTER_PASSWORD)
+        self.ui.create_main_ui()
+        self.ui._api_button.invoke()
+        external = self.ui._external_api_window
+        self.assertEqual(external._generate_button.cget("state"), "disabled")
+        for button in external._endpoint.master.winfo_children():
+            if button.cget("text") == "Подключить Pegboard":
+                button.invoke()
+                break
+        dialog = external._pegboard_window
+        dialog._extension_id.insert(0, "a" * 32)
+        with patch("utils.external_api_ui.messagebox.showinfo") as info:
+            dialog._register_host()
+            self.assertEqual(info.call_args.args[1], "Хост зарегистрирован")
+            dialog._register_host()
+            self.assertEqual(info.call_args.args[1], "Уже зарегистрировано")
+        dialog._extension_id.delete(0, "end")
+        dialog._extension_id.insert(0, "b" * 32)
+        with patch("utils.external_api_ui.messagebox.askyesno", return_value=False) as confirm:
+            dialog._register_host()
+        confirm.assert_called_once()
+        self.assertTrue(registration.prepare("", "a" * 32).matches)
+        self.assertIsNone(self.ui._local_api.port)
 
     def test_external_app_tables_fit_the_text_at_high_dpi(self):
         self.ui.tk.call("tk", "scaling", 192 / 72)

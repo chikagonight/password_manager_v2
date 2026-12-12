@@ -94,3 +94,8 @@ def web_origin(url: str) -> tuple[str, str, int]:
     if not parsed.hostname or not parsed.hostname.isascii():
         raise ValidationError("Укажите адрес сайта. Для международного домена используйте Punycode")
     return parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
+
+
+def validate_pegboard_extension_id(extension_id: str) -> None:
+    if not re.fullmatch(r"[a-p]{32}", extension_id):
+        raise ValidationError("Введите ID из chrome://extensions (32 строчные буквы от a до p).")
