@@ -31,6 +31,8 @@ from password_safe.updates import LINUX_FILENAME, SETUP_FILENAME, Release, Updat
 from password_safe.version import APP_VERSION
 from record_window import RecordWindow
 from ui_compat import configure_linux_scaling, configure_stable_windows_dpi
+from utils.external_api_ui import ExternalApiWindow
+from utils.local_api import API_HOST, LocalApiServer
 from utils.tk_clipboard import protect_password_entry
 
 configure_stable_windows_dpi()
@@ -53,6 +55,7 @@ class Ui(ctk.CTk):
         releases_url: str = "",
         install_update: Callable[[Release, ProgressCallback], None] | None = None,
         update_asset_name: str = SETUP_FILENAME,
+        local_api: LocalApiServer | None = None,
     ):
         self.password_manager_app = password_manager_app
         self._data_dir = data_dir
@@ -61,6 +64,8 @@ class Ui(ctk.CTk):
         self._releases_url = releases_url
         self._install_update = install_update
         self._update_asset_name = update_asset_name
+        self._local_api = local_api
+        self._external_api_window: ExternalApiWindow | None = None
         self._installing_update = False
         ctk.set_default_color_theme("dark-blue")
         ctk.set_appearance_mode(str(self.password_manager_app.settings["theme"]))
@@ -450,6 +455,62 @@ class Ui(ctk.CTk):
             ctk.CTkLabel(
                 panel, text=f"Данные: {self._data_dir}", wraplength=480, text_color="gray60",
             ).grid(row=10, column=0, columnspan=2, padx=10, pady=(8, 6), sticky="w")
+        if self._local_api is not None:
+            self._create_external_api_settings(panel)
+
+    def _create_external_api_settings(self, panel: ctk.CTkFrame) -> None:
+        self._api_switch = ctk.CTkSwitch(panel, text="Локальный API", command=self._toggle_external_api)
+        self._api_switch.grid(row=11, column=0, padx=10, pady=5, sticky="w")
+        self._api_button = ctk.CTkButton(panel, text="Внешние приложения", command=self._open_external_api_window)
+        self._api_button.grid(row=11, column=1, padx=10, pady=5, sticky="ew")
+        self._api_status = ctk.CTkLabel(panel, text="", wraplength=460, justify="left")
+        self._api_status.grid(row=12, column=0, columnspan=2, padx=10, pady=(0, 5), sticky="w")
+        if self.password_manager_app.settings["external_api_enabled"]:
+            self._api_switch.select()
+            try:
+                self._local_api.start()
+            except OSError:
+                self._update_api_status("API не запустился. Проверьте поддержку TLS-PSK и доступность порта.")
+                return
+        self._update_api_status()
+
+    def _toggle_external_api(self) -> None:
+        enabled = bool(self._api_switch.get())
+        try:
+            if enabled:
+                self._local_api.start()
+            self.password_manager_app.save_setting("external_api_enabled", enabled)
+        except OSError:
+            if enabled:
+                self._local_api.stop()
+                self._api_switch.deselect()
+            else:
+                self._api_switch.select()
+            self._update_api_status("Не удалось применить настройку API. Проверьте порт, TLS-PSK и каталог данных.")
+            return
+        if not enabled:
+            self._stop_external_api()
+        self._update_api_status()
+
+    def _update_api_status(self, error: str = "") -> None:
+        port = self._local_api.port
+        self._api_button.configure(state="normal" if port else "disabled")
+        self._api_status.configure(text=error or (f"https://{API_HOST}:{port}" if port else "API выключен"))
+
+    def _open_external_api_window(self) -> None:
+        if self._external_api_window is not None and self._external_api_window.winfo_exists():
+            self._external_api_window.focus()
+            return
+        self._external_api_window = ExternalApiWindow(
+            self, self.password_manager_app, f"https://{API_HOST}:{self._local_api.port}", self.copy_to_clipboard,
+        )
+
+    def _stop_external_api(self) -> None:
+        if self._local_api is not None:
+            self._local_api.stop()
+        if self._external_api_window is not None and self._external_api_window.winfo_exists():
+            self._external_api_window.destroy()
+        self._external_api_window = None
 
     def _start_update_check(self) -> None:
         check_updates = self._check_updates
@@ -801,6 +862,7 @@ class Ui(ctk.CTk):
         )
 
     def _start_csv_import(self, path: str) -> None:
+        self.password_manager_app.pause_external_access(True)
         self._cancel_lock_timer()
         self._import_running = True
         self._import_queue = queue.Queue()
@@ -873,6 +935,7 @@ class Ui(ctk.CTk):
 
     def _finish_csv_import(self) -> None:
         self._import_running = False
+        self.password_manager_app.pause_external_access(False)
         if self.import_dialog is not None and self.import_dialog.winfo_exists():
             with suppress(Exception):
                 self.import_dialog.grab_release()
@@ -1014,6 +1077,7 @@ class Ui(ctk.CTk):
             return
         self._clear_clipboard_if_unchanged()
         self.password_manager_app.lock()
+        self._stop_external_api()
         self.unbind_all("<Any-KeyPress>")
         self.unbind_all("<Any-Button>")
         self.show_lock_screen()
@@ -1055,6 +1119,7 @@ class Ui(ctk.CTk):
             self._status_job = None
         self._clear_clipboard_if_unchanged()
         self.password_manager_app.lock()
+        self._stop_external_api()
         # CustomTkinter schedules callbacks on both the root and its child widgets.
         # Cancel their Tcl timers; each widget's destroy still owns command cleanup.
         for job in self.tk.splitlist(self.tk.call("after", "info")):

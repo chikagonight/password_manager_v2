@@ -1,8 +1,11 @@
 """Use cases: own session state and coordinate the outbound ports."""
 
-from collections.abc import Callable
-from dataclasses import replace
+import secrets
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from threading import RLock
 
 from models import PasswordRecord, utc_now
 from password_safe.domain import (
@@ -13,6 +16,7 @@ from password_safe.domain import (
     normalize_web_url,
     record_fields,
     validate_master_password,
+    web_origin,
 )
 from password_safe.ports import (
     CsvImportData,
@@ -32,6 +36,15 @@ from password_safe.ports import (
     VaultPort,
 )
 from password_safe.updates import Release, UpdateError, version_key
+
+MAX_EXTERNAL_RECORDS = 32
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalClient:
+    name: str
+    key: bytes = field(repr=False)
+    records: dict[str, tuple[str, str, int]] = field(repr=False)
 
 
 class InstallUpdate:
@@ -69,6 +82,9 @@ class PasswordSafe:
         self._generate = generator
         self.settings = settings.load()
         self._records: list[PasswordRecord] = []
+        self._external_lock = RLock()
+        self._external_clients: dict[str, ExternalClient] = {}
+        self._external_paused = False
 
     @property
     def is_locked(self) -> bool:
@@ -148,8 +164,87 @@ class PasswordSafe:
         return len(self._records)
 
     def lock(self) -> None:
-        self._vault.lock()
-        self._clear_records()
+        with self._external_lock:
+            self._external_clients.clear()
+            self._vault.lock()
+            self._clear_records()
+
+    def external_record_choices(self) -> list[tuple[str, str, str, str]]:
+        self._require_unlocked()
+        choices = []
+        for record in self._records:
+            with suppress(ValidationError):
+                web_origin(record.url_link_service)
+                choices.append((record.id, record.record_name, record.login, record.url_link_service))
+        return choices
+
+    def create_external_key(self, name: str, record_ids: tuple[str, ...]) -> str:
+        with self._external_lock:
+            self._require_external_access()
+            name = name.strip()
+            if not name or len(name) > 80:
+                raise ValidationError("Укажите название приложения длиной до 80 символов")
+            if not 1 <= len(record_ids) <= MAX_EXTERNAL_RECORDS:
+                raise ValidationError(f"Выберите от 1 до {MAX_EXTERNAL_RECORDS} записей")
+            records = {
+                record_id: web_origin(self._find_record(record_id).url_link_service)
+                for record_id in record_ids
+            }
+            client_id = secrets.token_hex(16)
+            key = secrets.token_bytes(32)
+            self._external_clients[client_id] = ExternalClient(name, key, records)
+            return f"{client_id}.{key.hex()}"
+
+    def external_clients(self) -> list[tuple[str, str]]:
+        with self._external_lock:
+            return [(client_id, client.name) for client_id, client in self._external_clients.items()]
+
+    def revoke_external_key(self, client_id: str) -> None:
+        with self._external_lock:
+            self._external_clients.pop(client_id, None)
+
+    def pause_external_access(self, paused: bool) -> None:
+        with self._external_lock:
+            self._external_paused = paused
+
+    def external_key_for(self, client_id: str) -> bytes:
+        with self._external_lock:
+            if self.is_locked or self._external_paused or not self.settings["external_api_enabled"]:
+                return b""
+            client = self._external_clients.get(client_id)
+            return client.key if client else b""
+
+    @contextmanager
+    def external_read(
+        self, client_id: str, site: str, record_id: str | None,
+    ) -> Iterator[dict[str, object] | None]:
+        # Hold the same guard through the bounded response write and session state changes.
+        with self._external_lock:
+            self._require_external_access()
+            client = self._external_clients.get(client_id)
+            if client is None:
+                raise PermissionError
+            origin = web_origin(site)
+            matches = []
+            for record in self._records:
+                if client.records.get(record.id) != origin:
+                    continue
+                with suppress(ValidationError):
+                    if web_origin(record.url_link_service) == origin:
+                        matches.append(record)
+            if record_id is None:
+                yield {"records": [
+                    {"id": record.id, "name": record.record_name, "login": record.login}
+                    for record in matches
+                ]}
+            else:
+                record = next((record for record in matches if record.id == record_id), None)
+                yield {"password": record.password} if record else None
+
+    def _require_external_access(self) -> None:
+        self._require_unlocked()
+        if self._external_paused or not self.settings["external_api_enabled"]:
+            raise PermissionError
 
     def _clear_records(self) -> None:
         for record in self._records:
@@ -216,7 +311,8 @@ class PasswordSafe:
 
     def _commit(self, candidate: list[PasswordRecord]) -> None:
         self._vault.save(candidate)
-        self._records = candidate
+        with self._external_lock:
+            self._records = candidate
 
     def password_generate(self, length_password: int | str) -> str:
         generated = self._generate(length_password)
@@ -273,10 +369,12 @@ class PasswordSafe:
     ) -> None:
         if not master_password:
             raise ValidationError("Введите мастер-пароль резервной копии")
-        self._vault.restore_backup(
-            master_password, Path(source) if source is not None else None, replace_existing=replace_existing,
-        )
-        self._clear_records()
+        with self._external_lock:
+            self._vault.restore_backup(
+                master_password, Path(source) if source is not None else None, replace_existing=replace_existing,
+            )
+            self._external_clients.clear()
+            self._clear_records()
 
     def change_master_password(
         self, current_password: str, new_password: str, repeat_password: str,
@@ -292,7 +390,10 @@ class PasswordSafe:
         if type(value) is not type(settings[key]) or value != settings[key]:
             raise ValidationError("Недопустимое значение настройки")
         self._settings.save_all(settings)
-        self.settings = settings
+        with self._external_lock:
+            self.settings = settings
+            if not settings["external_api_enabled"]:
+                self._external_clients.clear()
 
     def open_url(self, value: str) -> None:
         url = normalize_web_url(value)

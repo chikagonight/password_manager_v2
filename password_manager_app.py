@@ -21,6 +21,7 @@ from utils.browser_csv import BrowserCsvError, read_browser_csv, write_password_
 from utils.desktop_update import READY_ENV, UPDATE_ARGUMENT, DesktopUpdateInstaller, apply_linux_update
 from utils.github_releases import RELEASES_URL, GitHubReleases
 from utils.legacy_records import LegacyJsonRecords
+from utils.local_api import LocalApiServer
 from utils.password_tools import PasswordGenerator
 from utils.settings_tools import SettingsTools
 from utils.update_download import GitHubUpdateDownload
@@ -112,6 +113,7 @@ def main() -> None:
         app, data_dir=app.data_dir, clipboard_factory=clipboard_factory,
         check_updates=update_checker.check, install_update=install_update,
         releases_url=RELEASES_URL, update_asset_name=asset_name,
+        local_api=LocalApiServer(app),
     )
     if getattr(sys, "frozen", False) and (ready := os.environ.pop(READY_ENV, None)):
         def signal_ready() -> None:

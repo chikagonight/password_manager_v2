@@ -1,4 +1,5 @@
 import os
+import ssl
 import tempfile
 import threading
 import time
@@ -15,6 +16,8 @@ from password_safe.updates import Release, UpdateChecker, UpdateError
 from password_safe.version import APP_VERSION
 from record_window import RecordWindow
 from tests.test_vault_store import MASTER_PASSWORD, make_record
+from utils.local_api import LocalApiServer
+from utils.local_api_client import read_records
 from utils.vault_store import VaultStore
 
 
@@ -41,6 +44,31 @@ class DesktopRecoveryTests(unittest.TestCase):
         )
         self.ui.withdraw()
         self.addCleanup(self.ui.on_close)
+
+    @unittest.skipUnless(getattr(ssl, "HAS_PSK", False), "requires OpenSSL PSK")
+    def test_external_api_settings_control_the_listener_and_session_key(self):
+        api = LocalApiServer(self.app, port=0)
+        self.addCleanup(api.stop)
+        self.ui._local_api = api
+        self.app.create_vault(MASTER_PASSWORD, MASTER_PASSWORD)
+        record = self.app.save_record("Demo", "", "", "", "", "https://example.test")
+        self.ui.create_main_ui()
+        self.assertIsNone(api.port)
+        self.ui._api_switch.toggle()
+        self.assertIsNotNone(api.port)
+        self.ui._open_external_api_window()
+        window = self.ui._external_api_window
+        window._name.insert(0, "Demo client")
+        window._records.selection_set(record.id)
+        window._generate()
+        key = window._key.get()
+        status, response = read_records(key, "https://example.test", port=api.port)
+        self.assertEqual(status, 200)
+        self.assertEqual(response["records"][0]["id"], record.id)
+        self.ui.lock_now()
+        self.assertIsNone(api.port)
+        self.assertFalse(window.winfo_exists())
+        self.assertFalse(self.app.external_clients())
 
     @staticmethod
     def _buttons(widget):

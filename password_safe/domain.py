@@ -11,6 +11,7 @@ DEFAULT_SETTINGS = {
     "theme": "Dark",
     "auto_lock_minutes": 5,
     "clipboard_clear_seconds": 30,
+    "external_api_enabled": False,
 }
 
 
@@ -78,8 +79,18 @@ def normalize_settings(values: object) -> dict[str, str | int]:
     theme = values.get("theme")
     if theme in ("Dark", "Light", "System"):
         defaults["theme"] = theme
+    external_api_enabled = values.get("external_api_enabled")
+    if type(external_api_enabled) is bool:
+        defaults["external_api_enabled"] = external_api_enabled
     for key, maximum in (("auto_lock_minutes", 30), ("clipboard_clear_seconds", 300)):
         value = values.get(key)
         if type(value) is int and 1 <= value <= maximum:
             defaults[key] = value
     return defaults
+
+
+def web_origin(url: str) -> tuple[str, str, int]:
+    parsed = urlsplit(normalize_web_url(url))
+    if not parsed.hostname or not parsed.hostname.isascii():
+        raise ValidationError("Укажите адрес сайта. Для международного домена используйте Punycode")
+    return parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
