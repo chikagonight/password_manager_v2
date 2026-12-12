@@ -18,25 +18,28 @@ class ExternalApiWindow(ctk.CTkToplevel):
         self._app = app
         self._copy = copy
         self.title("Внешние приложения")
-        self.geometry("560x510")
-        self.minsize(480, 430)
+        self.geometry("560x550")
+        self.minsize(480, 470)
         self.transient(parent)
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(3, weight=2)
-        self.grid_rowconfigure(7, weight=1)
+        self.grid_rowconfigure(4, weight=2)
+        self.grid_rowconfigure(8, weight=1)
 
         ctk.CTkLabel(self, text=endpoint).grid(row=0, column=0, padx=12, pady=(8, 0), sticky="w")
         self._name = ctk.CTkEntry(self, placeholder_text="Название приложения")
         self._name.grid(row=1, column=0, padx=12, pady=5, sticky="ew")
-        ctk.CTkLabel(self, text=f"Выберите записи для ключа (до {MAX_EXTERNAL_RECORDS})").grid(
-            row=2, column=0, padx=12, sticky="w",
+        self._full_vault = ctk.CTkCheckBox(
+            self, text="Разрешить чтение всех паролей", command=self._update_scope,
         )
-        self._records = self._table(3, ("name", "login", "site"), ("Запись", "Логин", "Адрес"), "extended")
+        self._full_vault.grid(row=2, column=0, padx=12, pady=5, sticky="w")
+        self._scope_label = ctk.CTkLabel(self)
+        self._scope_label.grid(row=3, column=0, padx=12, sticky="w")
+        self._records = self._table(4, ("name", "login", "site"), ("Запись", "Логин", "Адрес"), "extended")
         for record_id, name, login, site in app.external_record_choices():
             self._records.insert("", "end", iid=record_id, values=(name, login, site))
-        ctk.CTkButton(self, text="Создать ключ", command=self._generate).grid(row=4, column=0, padx=12, pady=5, sticky="ew")
+        ctk.CTkButton(self, text="Создать ключ", command=self._generate).grid(row=5, column=0, padx=12, pady=5, sticky="ew")
         key_panel = ctk.CTkFrame(self, fg_color="transparent")
-        key_panel.grid(row=5, column=0, padx=12, sticky="ew")
+        key_panel.grid(row=6, column=0, padx=12, sticky="ew")
         key_panel.grid_columnconfigure(0, weight=1)
         self._key = ctk.CTkEntry(key_panel, placeholder_text="Ключ показывается один раз")
         self._key.grid(row=0, column=0, padx=(0, 6), sticky="ew")
@@ -46,15 +49,16 @@ class ExternalApiWindow(ctk.CTkToplevel):
             key_panel, text="Скопировать", command=self._copy_key, state="disabled", width=110,
         )
         self._copy_button.grid(row=0, column=1)
-        ctk.CTkLabel(self, text="Ключи текущего сеанса").grid(row=6, column=0, padx=12, sticky="w")
-        self._clients = self._table(7, ("name", "id"), ("Приложение", "Идентификатор"), "browse")
+        ctk.CTkLabel(self, text="Ключи текущего сеанса").grid(row=7, column=0, padx=12, sticky="w")
+        self._clients = self._table(8, ("name", "scope", "id"), ("Приложение", "Доступ", "Идентификатор"), "browse")
         ctk.CTkButton(self, text="Отозвать выбранный ключ", command=self._revoke).grid(
-            row=8, column=0, padx=12, pady=5, sticky="ew",
+            row=9, column=0, padx=12, pady=5, sticky="ew",
         )
-        ctk.CTkLabel(self, text="Документация", text_color="gray60").grid(row=9, column=0, padx=12, sticky="w")
+        ctk.CTkLabel(self, text="Документация", text_color="gray60").grid(row=10, column=0, padx=12, sticky="w")
         ctk.CTkLabel(self, text="Ключи действуют до блокировки или выключения API.", wraplength=450).grid(
-            row=10, column=0, padx=12, pady=(0, 8), sticky="w",
+            row=11, column=0, padx=12, pady=(0, 8), sticky="w",
         )
+        self._update_scope()
         self._refresh_clients()
 
     def _table(self, row: int, columns: tuple[str, ...], titles: tuple[str, ...], mode: str) -> ttk.Treeview:
@@ -72,9 +76,20 @@ class ExternalApiWindow(ctk.CTkToplevel):
             tree.column(column, width=120, minwidth=60)
         return tree
 
+    def _update_scope(self) -> None:
+        if self._full_vault.get():
+            self._scope_label.configure(text="Ключ даст доступ ко всем текущим и новым записям")
+            self._records.configure(selectmode="none")
+        else:
+            self._scope_label.configure(text=f"Выберите записи для ключа (до {MAX_EXTERNAL_RECORDS})")
+            self._records.configure(selectmode="extended")
+
     def _generate(self) -> None:
+        full_vault = bool(self._full_vault.get())
         try:
-            key = self._app.create_external_key(self._name.get(), self._records.selection())
+            key = self._app.create_external_key(
+                self._name.get(), () if full_vault else self._records.selection(), full_vault=full_vault,
+            )
         except (ValidationError, VaultError) as exc:
             messagebox.showerror("Внешние приложения", str(exc), parent=self)
             return
@@ -98,8 +113,9 @@ class ExternalApiWindow(ctk.CTkToplevel):
     def _refresh_clients(self) -> None:
         for node in self._clients.get_children():
             self._clients.delete(node)
-        for client_id, name in self._app.external_clients():
-            self._clients.insert("", "end", iid=client_id, values=(name, client_id))
+        for client_id, name, full_vault in self._app.external_clients():
+            scope = "Всё хранилище" if full_vault else "Выбранные записи"
+            self._clients.insert("", "end", iid=client_id, values=(name, scope, client_id))
 
     def _revoke(self) -> None:
         for client_id in self._clients.selection():

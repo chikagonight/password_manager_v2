@@ -8,11 +8,37 @@ import re
 import ssl
 import warnings
 
-from utils.local_api import API_HOST, API_PORT, MAX_RESPONSE_BYTES, PASSWORD_PATH, RECORDS_PATH, configure_tls
+from password_safe.application import MAX_VAULT_PAGE_SIZE
+from utils.local_api import (
+    API_HOST,
+    API_PORT,
+    MAX_RESPONSE_BYTES,
+    PASSWORD_PATH,
+    RECORDS_PATH,
+    VAULT_RECORDS_PATH,
+    configure_tls,
+)
 
 
 def read_records(
-    pairing_key: str, site: str, record_id: str | None = None, *, port: int = API_PORT,
+    pairing_key: str, site: str | None, record_id: str | None = None, *, port: int = API_PORT,
+) -> tuple[int, dict[str, object]]:
+    body = {"site": site} if site is not None else {}
+    if record_id is None:
+        return _request(pairing_key, RECORDS_PATH, body, port)
+    return _request(pairing_key, PASSWORD_PATH, {**body, "id": record_id}, port)
+
+
+def read_vault_records(
+    pairing_key: str, *, offset: int = 0, limit: int = MAX_VAULT_PAGE_SIZE,
+    include_passwords: bool = False, port: int = API_PORT,
+) -> tuple[int, dict[str, object]]:
+    body = {"offset": offset, "limit": limit, "include_passwords": include_passwords}
+    return _request(pairing_key, VAULT_RECORDS_PATH, body, port)
+
+
+def _request(
+    pairing_key: str, path: str, body: dict[str, object], port: int,
 ) -> tuple[int, dict[str, object]]:
     if not re.fullmatch(r"[a-f0-9]{32}\.[a-f0-9]{64}", pairing_key):
         raise ValueError("Некорректный формат ключа")
@@ -25,11 +51,6 @@ def read_records(
     secret = bytes.fromhex(key)
     context.set_psk_client_callback(lambda _hint: (client_id, secret))
     connection = http.client.HTTPSConnection(API_HOST, port, context=context, timeout=5)
-    path = RECORDS_PATH
-    body = {"site": site}
-    if record_id is not None:
-        path = PASSWORD_PATH
-        body["id"] = record_id
     try:
         connection.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
         response = connection.getresponse()

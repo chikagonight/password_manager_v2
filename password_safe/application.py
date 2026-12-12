@@ -38,13 +38,18 @@ from password_safe.ports import (
 from password_safe.updates import Release, UpdateError, version_key
 
 MAX_EXTERNAL_RECORDS = 32
+MAX_VAULT_PAGE_SIZE = 100
 
 
 @dataclass(frozen=True, slots=True)
 class ExternalClient:
     name: str
     key: bytes = field(repr=False)
-    records: dict[str, tuple[str, str, int]] = field(repr=False)
+    records: dict[str, tuple[str, str, int]] | None = field(repr=False)
+
+    @property
+    def full_vault(self) -> bool:
+        return self.records is None
 
 
 class InstallUpdate:
@@ -182,26 +187,33 @@ class PasswordSafe:
                 choices.append((record.id, record.record_name, record.login, record.url_link_service))
         return choices
 
-    def create_external_key(self, name: str, record_ids: tuple[str, ...]) -> str:
+    def create_external_key(
+        self, name: str, record_ids: tuple[str, ...] = (), *, full_vault: bool = False,
+    ) -> str:
         with self._external_lock:
             self._require_external_access()
             name = name.strip()
             if not name or len(name) > 80:
                 raise ValidationError("Укажите название приложения длиной до 80 символов")
-            if not 1 <= len(record_ids) <= MAX_EXTERNAL_RECORDS:
-                raise ValidationError(f"Выберите от 1 до {MAX_EXTERNAL_RECORDS} записей")
-            records = {
-                record_id: web_origin(self._find_record(record_id).url_link_service)
-                for record_id in record_ids
-            }
+            records = None
+            if not full_vault:
+                if not 1 <= len(record_ids) <= MAX_EXTERNAL_RECORDS:
+                    raise ValidationError(f"Выберите от 1 до {MAX_EXTERNAL_RECORDS} записей")
+                records = {
+                    record_id: web_origin(self._find_record(record_id).url_link_service)
+                    for record_id in record_ids
+                }
             client_id = secrets.token_hex(16)
             key = secrets.token_bytes(32)
             self._external_clients[client_id] = ExternalClient(name, key, records)
             return f"{client_id}.{key.hex()}"
 
-    def external_clients(self) -> list[tuple[str, str]]:
+    def external_clients(self) -> list[tuple[str, str, bool]]:
         with self._external_lock:
-            return [(client_id, client.name) for client_id, client in self._external_clients.items()]
+            return [
+                (client_id, client.name, client.full_vault)
+                for client_id, client in self._external_clients.items()
+            ]
 
     def revoke_external_key(self, client_id: str) -> None:
         with self._external_lock:
@@ -220,18 +232,21 @@ class PasswordSafe:
 
     @contextmanager
     def external_read(
-        self, client_id: str, site: str, record_id: str | None,
+        self, client_id: str, site: str | None, record_id: str | None,
     ) -> Iterator[dict[str, object] | None]:
         # Hold the same guard through the bounded response write and session state changes.
         with self._external_lock:
-            self._require_external_access()
-            client = self._external_clients.get(client_id)
-            if client is None:
-                raise PermissionError
+            client = self._require_external_client(client_id)
+            if site is None:
+                if not client.full_vault:
+                    raise PermissionError
+                record = next((record for record in self._records if record.id == record_id), None)
+                yield {"password": record.password} if record else None
+                return
             origin = web_origin(site)
             matches = []
             for record in self._records:
-                if client.records.get(record.id) != origin:
+                if client.records is not None and client.records.get(record.id) != origin:
                     continue
                 with suppress(ValidationError):
                     if web_origin(record.url_link_service) == origin:
@@ -244,6 +259,38 @@ class PasswordSafe:
             else:
                 record = next((record for record in matches if record.id == record_id), None)
                 yield {"password": record.password} if record else None
+
+    @contextmanager
+    def external_vault_page(
+        self, client_id: str, offset: int, limit: int, include_passwords: bool,
+    ) -> Iterator[dict[str, object]]:
+        with self._external_lock:
+            if not self._require_external_client(client_id).full_vault:
+                raise PermissionError
+            if (
+                type(offset) is not int or offset < 0
+                or type(limit) is not int or not 1 <= limit <= MAX_VAULT_PAGE_SIZE
+                or type(include_passwords) is not bool
+            ):
+                raise ValidationError("Некорректные параметры страницы хранилища")
+            end = offset + limit
+            records = []
+            for record in self._records[offset:end]:
+                item = {
+                    "id": record.id, "name": record.record_name,
+                    "login": record.login, "site": record.url_link_service,
+                }
+                if include_passwords:
+                    item["password"] = record.password
+                records.append(item)
+            yield {"records": records, "next_offset": end if end < len(self._records) else None}
+
+    def _require_external_client(self, client_id: str) -> ExternalClient:
+        self._require_external_access()
+        client = self._external_clients.get(client_id)
+        if client is None:
+            raise PermissionError
+        return client
 
     def _require_external_access(self) -> None:
         self._require_unlocked()

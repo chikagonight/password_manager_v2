@@ -17,7 +17,7 @@ from password_safe.version import APP_VERSION
 from record_window import RecordWindow
 from tests.test_vault_store import MASTER_PASSWORD, make_record
 from utils.local_api import LocalApiServer
-from utils.local_api_client import read_records
+from utils.local_api_client import read_records, read_vault_records
 from utils.vault_store import VaultStore
 
 
@@ -65,6 +65,15 @@ class DesktopRecoveryTests(unittest.TestCase):
         status, response = read_records(key, "https://example.test", port=api.port)
         self.assertEqual(status, 200)
         self.assertEqual(response["records"][0]["id"], record.id)
+        self.assertEqual(read_vault_records(key, port=api.port)[0], 403)
+
+        window._full_vault.toggle()
+        window._generate()
+        full_key = window._key.get()
+        status, response = read_vault_records(full_key, include_passwords=True, port=api.port)
+        self.assertEqual(status, 200)
+        self.assertEqual(response["records"][0]["id"], record.id)
+        self.assertIn("password", response["records"][0])
         self.ui.lock_now()
         self.assertIsNone(api.port)
         self.assertFalse(window.winfo_exists())

@@ -9,7 +9,7 @@ from pathlib import Path
 
 from password_manager_app import PasswordManagerApp
 from utils.local_api import API_HOST, PASSWORD_PATH, LocalApiServer, configure_tls
-from utils.local_api_client import read_records
+from utils.local_api_client import read_records, read_vault_records
 
 
 @unittest.skipUnless(ssl.HAS_PSK, "requires OpenSSL PSK")
@@ -94,3 +94,54 @@ class LocalApiTests(unittest.TestCase):
         wrong_key = f"{client_id}.{'00' * 32}"
         with self.assertRaises(ssl.SSLError):
             read_records(wrong_key, "https://example.test", port=self.api.port)
+
+    def test_full_vault_key_reads_all_pages_including_new_records_without_sites(self):
+        self.app.save_setting("external_api_enabled", True)
+        self.api.start()
+        key = self.app.create_external_key("widget", full_vault=True)
+        expected_ids = {self.allowed.id, self.denied.id}
+        for index in range(33):
+            last_record = self.app.save_record(f"Entry {index}", "", "", "sample", "sample", "")
+            expected_ids.add(last_record.id)
+
+        status, metadata = read_vault_records(key, limit=1, port=self.api.port)
+        self.assertEqual(status, 200)
+        self.assertNotIn("password", metadata["records"][0])
+
+        status, page = read_vault_records(key, limit=32, include_passwords=True, port=self.api.port)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(page["records"]), 32)
+        self.assertEqual(page["next_offset"], 32)
+        records = page["records"]
+        status, page = read_vault_records(key, offset=page["next_offset"], include_passwords=True, port=self.api.port)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(page["records"]), 3)
+        self.assertIsNone(page["next_offset"])
+        records_by_id = {record["id"]: record for record in records + page["records"]}
+        self.assertEqual(records_by_id.keys(), expected_ids)
+        self.assertEqual(records_by_id[last_record.id]["site"], "")
+        self.assertTrue(records_by_id[last_record.id].get("password") == "sample")
+        status, result = read_records(key, None, last_record.id, port=self.api.port)
+        self.assertEqual(status, 200)
+        self.assertTrue(result.get("password") == "sample")
+
+    def test_full_vault_requests_require_the_right_key_and_scope(self):
+        scoped_key = self.enable()
+        self.assertEqual(read_vault_records(scoped_key, include_passwords=True, port=self.api.port)[0], 403)
+        self.assertEqual(read_records(scoped_key, None, self.allowed.id, port=self.api.port)[0], 403)
+
+        key = self.app.create_external_key("widget", full_vault=True)
+        self.assertEqual(read_vault_records(key, limit=0, port=self.api.port)[0], 400)
+        client_id = key.split(".")[0]
+        wrong_key = f"{client_id}.{'00' * 32}"
+        with self.assertRaises(ssl.SSLError):
+            read_vault_records(wrong_key, include_passwords=True, port=self.api.port)
+
+        self.app.revoke_external_key(client_id)
+        with self.assertRaises(ssl.SSLError):
+            read_vault_records(key, include_passwords=True, port=self.api.port)
+
+        key = self.app.create_external_key("widget", full_vault=True)
+        self.app.lock()
+        with self.assertRaises(ssl.SSLError):
+            read_vault_records(key, include_passwords=True, port=self.api.port)

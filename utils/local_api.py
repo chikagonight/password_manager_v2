@@ -9,14 +9,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
 from threading import BoundedSemaphore, Thread, Timer
 
-from password_safe.application import PasswordSafe
-from password_safe.ports import ValidationError, VaultLockedError
+from password_safe.application import MAX_VAULT_PAGE_SIZE, PasswordSafe
+from password_safe.ports import VaultLockedError
 
 API_HOST = "127.0.0.1"
 API_PORT = 37651
 API_CIPHER = "ECDHE-PSK-CHACHA20-POLY1305"
 RECORDS_PATH = "/v1/records/search"
 PASSWORD_PATH = "/v1/records/password"
+VAULT_RECORDS_PATH = "/v1/vault/records"
 MAX_REQUEST_BYTES = 4096
 MAX_RESPONSE_BYTES = 256 * 1024
 
@@ -105,7 +106,7 @@ class _Handler(BaseHTTPRequestHandler):
         if hosts != [f"{API_HOST}:{self.server.server_port}"] or "Origin" in self.headers:
             self.send_error(400)
             return
-        if self.path not in (RECORDS_PATH, PASSWORD_PATH):
+        if self.path not in (RECORDS_PATH, PASSWORD_PATH, VAULT_RECORDS_PATH):
             self.send_error(404)
             return
         if (
@@ -120,28 +121,44 @@ class _Handler(BaseHTTPRequestHandler):
             if not 0 < length <= MAX_REQUEST_BYTES:
                 raise ValueError
             body = json.loads(self.rfile.read(length))
-            if not isinstance(body, dict) or not isinstance(body.get("site"), str):
-                raise ValueError
-            record_id = body.get("id")
-            if self.path == PASSWORD_PATH:
-                if body.keys() != {"site", "id"} or not isinstance(record_id, str) or not record_id:
-                    raise ValueError
-            elif body.keys() != {"site"}:
+            if not isinstance(body, dict):
                 raise ValueError
         except (ValueError, RecursionError):
             self.send_error(400)
             return
 
         try:
-            with self.server.app.external_read(self.request.psk_client_id, body["site"], record_id) as result:
+            with self._read(body) as result:
                 if result is None:
                     self._json(404, {"error": "record_not_found"})
                 else:
                     self._json(200, result)
-        except ValidationError:
+        except ValueError:
             self.send_error(400)
         except (VaultLockedError, PermissionError):
             self._json(403, {"error": "access_denied"})
+
+    def _read(self, body: dict[str, object]):
+        app = self.server.app
+        client_id = self.request.psk_client_id
+        if self.path == VAULT_RECORDS_PATH:
+            if body.keys() - {"offset", "limit", "include_passwords"}:
+                raise ValueError
+            return app.external_vault_page(
+                client_id, body.get("offset", 0), body.get("limit", MAX_VAULT_PAGE_SIZE),
+                body.get("include_passwords", False),
+            )
+        site = body.get("site")
+        if "site" in body and not isinstance(site, str):
+            raise ValueError
+        if self.path == RECORDS_PATH:
+            if body.keys() != {"site"}:
+                raise ValueError
+            return app.external_read(client_id, site, None)
+        record_id = body.get("id")
+        if body.keys() not in ({"id"}, {"id", "site"}) or not isinstance(record_id, str) or not record_id:
+            raise ValueError
+        return app.external_read(client_id, site, record_id)
 
     def _json(self, code: int, body: dict[str, object]) -> None:
         payload = json.dumps(body).encode("ascii")
