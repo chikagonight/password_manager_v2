@@ -6,7 +6,7 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from tkinter import TclError
+from tkinter import TclError, font, ttk
 from unittest.mock import Mock, patch
 
 from password_manager_app import PasswordManagerApp
@@ -16,6 +16,7 @@ from password_safe.updates import Release, UpdateChecker, UpdateError
 from password_safe.version import APP_VERSION
 from record_window import RecordWindow
 from tests.test_vault_store import MASTER_PASSWORD, make_record
+from utils.external_api_ui import ExternalApiWindow
 from utils.local_api import LocalApiServer
 from utils.local_api_client import read_records, read_vault_records
 from utils.vault_store import VaultStore
@@ -78,6 +79,30 @@ class DesktopRecoveryTests(unittest.TestCase):
         self.assertIsNone(api.port)
         self.assertFalse(window.winfo_exists())
         self.assertFalse(self.app.external_clients())
+
+    def test_external_app_tables_fit_the_text_at_high_dpi(self):
+        self.ui.tk.call("tk", "scaling", 192 / 72)
+        table_font = font.Font(root=self.ui, font="TkDefaultFont")
+        table_font.configure(size=11)
+        ttk.Style(self.ui).configure("Treeview", font=table_font)
+        self.app.create_vault(MASTER_PASSWORD, MASTER_PASSWORD)
+        self.app.save_record("Первая запись", "", "", "", "", "https://first.example.test")
+        self.app.save_record("Вторая запись", "", "", "", "", "https://second.example.test")
+        self.app.save_setting("external_api_enabled", True)
+        self.app.create_external_key("Первое приложение", full_vault=True)
+        self.app.create_external_key("Второе приложение", full_vault=True)
+        self.ui.deiconify()
+        window = ExternalApiWindow(self.ui, self.app, "https://127.0.0.1:37651", Mock())
+        self.addCleanup(window.destroy)
+        window.update()
+
+        for table in (window._records, window._clients):
+            with self.subTest(table=table):
+                first, second = table.get_children()
+                _, first_y, _, row_height = table.bbox(first)
+                _, second_y, _, _ = table.bbox(second)
+                self.assertGreater(row_height, table_font.metrics("linespace"))
+                self.assertEqual(second_y - first_y, row_height)
 
     @staticmethod
     def _buttons(widget):

@@ -1,13 +1,15 @@
 """Settings dialog for granting and revoking local API access."""
 
 from collections.abc import Callable
-from tkinter import messagebox, ttk
+from tkinter import font, messagebox, ttk
 
 import customtkinter as ctk
 
 from password_safe.application import MAX_EXTERNAL_RECORDS, PasswordSafe
 from password_safe.ports import ValidationError, VaultError
 from utils.tk_clipboard import protect_password_entry
+
+_TABLE_STYLE = "ExternalApi.Treeview"
 
 
 class ExternalApiWindow(ctk.CTkToplevel):
@@ -24,6 +26,11 @@ class ExternalApiWindow(ctk.CTkToplevel):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(4, weight=2)
         self.grid_rowconfigure(8, weight=1)
+
+        style = ttk.Style(self)
+        row_font = font.Font(root=self, font=style.lookup(_TABLE_STYLE, "font") or "TkDefaultFont")
+        row_height = max(self.winfo_pixels("18p"), row_font.metrics("linespace") + self.winfo_pixels("4p"))
+        style.configure(_TABLE_STYLE, rowheight=row_height)
 
         ctk.CTkLabel(self, text=endpoint).grid(row=0, column=0, padx=12, pady=(8, 0), sticky="w")
         self._name = ctk.CTkEntry(self, placeholder_text="Название приложения")
@@ -66,7 +73,7 @@ class ExternalApiWindow(ctk.CTkToplevel):
         panel.grid(row=row, column=0, padx=12, sticky="nsew")
         panel.grid_rowconfigure(0, weight=1)
         panel.grid_columnconfigure(0, weight=1)
-        tree = ttk.Treeview(panel, columns=columns, show="headings", selectmode=mode, height=3)
+        tree = ttk.Treeview(panel, columns=columns, show="headings", selectmode=mode, height=3, style=_TABLE_STYLE)
         tree.grid(row=0, column=0, sticky="nsew")
         scroll = ttk.Scrollbar(panel, orient="vertical", command=tree.yview)
         scroll.grid(row=0, column=1, sticky="ns")
