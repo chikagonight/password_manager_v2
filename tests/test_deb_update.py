@@ -18,7 +18,7 @@ class DebUpdateTests(unittest.TestCase):
         self.tag = "v1.1.7"
         self.version = "1.1.7-1+ubuntu26.04"
         self.installer = DebUpdateInstaller(Path("/usr/lib/passwordsafe/passwordSafe").resolve(), "26.04", "amd64")
-        self.artifact = Path("/tmp/fixture") / self.installer.asset_name(self.tag)
+        self.artifact = Path("/tmp/fixture") / self.installer.artifact_name(self.tag)
         self.installed = "installed\t1.1.6-1+ubuntu26.04"
         self.candidate = f"{DEB_PACKAGE}\t{self.version}\tamd64"
 
@@ -33,9 +33,17 @@ class DebUpdateTests(unittest.TestCase):
         with patch("utils.deb_update._package_output", return_value="some-other-package: /tmp/passwordSafe"):
             self.assertIsNone(DebUpdateInstaller.detect(Path("/tmp/passwordSafe")))
 
+    def test_public_name_is_stable_and_local_name_pins_version(self):
+        for tag in ("v1.1.11", "v2.0.0"):
+            self.assertEqual(self.installer.asset_name(tag), "passwordsafe-amd64.deb")
+            self.assertEqual(self.installer.artifact_name(tag), f"{DEB_PACKAGE}_{tag[1:]}-1+ubuntu26.04_amd64.deb")
+        for release, arch in (("24.04", "amd64"), ("26.04", "arm64"), ("", "")):
+            with self.assertRaises(UpdateError):
+                DebUpdateInstaller(self.installer.executable, release, arch).asset_name(self.tag)
+
     def test_release_metadata_selects_checksum_for_matching_deb_only(self):
         digest = hashlib.sha256(b"fixture package data").hexdigest()
-        names = [self.artifact.name.replace("amd64", "arm64"), self.artifact.name, "passwordSafe-linux-x86_64.tar.gz"]
+        names = [self.artifact.name, "passwordsafe-amd64.deb", "passwordsafe-arm64.deb", "passwordSafe-linux-x86_64.tar.gz"]
         response = io.BytesIO(json.dumps({
             "draft": False, "prerelease": False, "tag_name": self.tag,
             "assets": [
@@ -54,7 +62,7 @@ class DebUpdateTests(unittest.TestCase):
         response.headers = {"Content-Length": str(len(content))}
         release = Release(self.tag, "", True, hashlib.sha256(content).hexdigest())
         download = GitHubUpdateDownload(self.installer.asset_name)
-        use_case = InstallUpdate("1.1.6", download, self.installer, artifact_name=self.installer.asset_name)
+        use_case = InstallUpdate("1.1.6", download, self.installer, artifact_name=self.installer.artifact_name)
 
         def verify_artifact(artifact):
             self.assertEqual(artifact.name, self.artifact.name)
@@ -65,7 +73,7 @@ class DebUpdateTests(unittest.TestCase):
             patch.object(DebUpdateInstaller, "schedule", side_effect=verify_artifact) as install,
         ):
             use_case.run(release, lambda *_: None)
-            self.assertTrue(open_asset.call_args.args[0].endswith(self.artifact.name.replace("+", "%2B")))
+            self.assertTrue(open_asset.call_args.args[0].endswith("/v1.1.7/passwordsafe-amd64.deb"))
             install.assert_called_once()
 
     def test_verified_candidate_invokes_polkit_and_restarts_after_installation(self):

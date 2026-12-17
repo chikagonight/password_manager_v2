@@ -2,7 +2,12 @@ name: test
 
 on:
   push:
+    branches: ["**"]
+    tags: ["v*"]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   windows:
@@ -22,3 +27,105 @@ jobs:
         run: .\.venv\Scripts\python.exe -m unittest discover -s tests -v
       - name: Build
         run: .\build.ps1 -SkipDependencies
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/passwordSafe-Setup.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check release tag against application version
+        if: github.ref_type == 'tag'
+        run: |
+          python3 - <<'PY'
+          import os
+          from password_safe.version import APP_VERSION
+          from password_safe.updates import version_key
+          version_key(APP_VERSION)
+          if os.environ["GITHUB_REF_NAME"] != "v" + APP_VERSION:
+              raise SystemExit("Tag must match vAPP_VERSION")
+          PY
+      - name: Prepare Ubuntu 24.04 build environment
+        run: docker build -f packaging/linux/Dockerfile -t password-safe-build .
+      - name: Test and build portable archive
+        run: |
+          mkdir -p "$RUNNER_TEMP/work"
+          docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/work/home \
+            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/work:/work" password-safe-build bash /src/build-linux.sh
+      - name: Build Ubuntu 26.04 package
+        run: bash packaging/linux/build-deb.sh "$RUNNER_TEMP/work/dist"
+      - name: Install and launch DEB on Ubuntu 26.04
+        run: |
+          docker run --rm -v "$RUNNER_TEMP/work/dist/passwordsafe-amd64.deb:/tmp/passwordsafe-amd64.deb:ro" \
+            -e DEBIAN_FRONTEND=noninteractive ubuntu:26.04 bash -euc '
+              apt-get update
+              apt-get install -y --no-install-recommends xvfb xauth /tmp/passwordsafe-amd64.deb
+              test "$(readlink -f /usr/bin/passwordsafe)" = /usr/lib/passwordsafe/passwordSafe
+              status=0
+              xvfb-run -a timeout 10s passwordsafe > /tmp/start.log 2>&1 || status=$?
+              test "$status" = 124 && test ! -s /tmp/start.log
+            '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            ${{ runner.temp }}/work/dist/passwordSafe-linux-x86_64.tar.gz
+            ${{ runner.temp }}/work/dist/passwordsafe-amd64.deb
+          if-no-files-found: error
+          retention-days: 3
+
+  verify:
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Verify release files
+        run: |
+          test -s passwordSafe-Setup.exe
+          test -s passwordSafe-linux-x86_64.tar.gz
+          test -s passwordsafe-amd64.deb
+          file passwordSafe-Setup.exe | grep -q PE32
+          tar -tzf passwordSafe-linux-x86_64.tar.gz passwordSafe/passwordSafe
+          dpkg-deb -I passwordsafe-amd64.deb
+          sha256sum passwordSafe-Setup.exe passwordSafe-linux-x86_64.tar.gz passwordsafe-amd64.deb
+
+  publish:
+    needs: verify
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: release-${{ github.ref }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publish one release after checking all three uploaded files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
+          files=(passwordSafe-Setup.exe passwordSafe-linux-x86_64.tar.gz passwordsafe-amd64.deb)
+          for asset in "${files[@]}"; do test -s "$asset"; done
+          gh release create "$tag" --verify-tag --draft --title "passwordSafe $tag" --generate-notes "${files[@]}"
+          id=$(gh release view "$tag" --json databaseId --jq .databaseId)
+          gh api "repos/$GH_REPO/releases/$id" > "$RUNNER_TEMP/release.json"
+          jq -e '.draft and (.assets | length == 3)' "$RUNNER_TEMP/release.json"
+          for asset in "${files[@]}"; do
+            digest="sha256:$(sha256sum "$asset" | cut -d' ' -f1)"
+            jq -e --arg name "$asset" --arg digest "$digest" \
+              'any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest)' "$RUNNER_TEMP/release.json"
+          done
+          gh release edit "$tag" --draft=false

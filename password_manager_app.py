@@ -126,7 +126,7 @@ def main() -> None:
     if frozen:
         install_update = InstallUpdate(
             APP_VERSION, GitHubUpdateDownload(asset_name), deb or DesktopUpdateInstaller(executable),
-            artifact_name=deb.asset_name if deb else None,
+            artifact_name=deb.artifact_name if deb else None,
         ).run
     register_pegboard = None
     if sys.platform == "linux":

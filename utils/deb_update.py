@@ -51,8 +51,13 @@ class DebUpdateInstaller:
 
     def asset_name(self, tag: str) -> str:
         version_key(tag)
-        if not self.ubuntu_release or not self.architecture:
-            raise UpdateError("Для этой системы не удалось определить подходящий DEB-пакет.")
+        if (self.ubuntu_release, self.architecture) != ("26.04", "amd64"):
+            raise UpdateError("Пакет обновления доступен только для Ubuntu 26.04 amd64.")
+        return "passwordsafe-amd64.deb"
+
+    def artifact_name(self, tag: str) -> str:
+        # Keep the expected version locally for the dpkg metadata check before Polkit.
+        self.asset_name(tag)
         return f"{DEB_PACKAGE}_{tag.removeprefix('v')}-1+ubuntu{self.ubuntu_release}_{self.architecture}.deb"
 
     def schedule(self, artifact: Path) -> None:
