@@ -67,9 +67,14 @@ jobs:
               apt-get update
               apt-get install -y --no-install-recommends xvfb xauth /tmp/passwordsafe-amd64.deb
               test "$(readlink -f /usr/bin/passwordsafe)" = /usr/lib/passwordsafe/passwordSafe
+              test -r /etc/fonts/fonts.conf
               status=0
               xvfb-run -a timeout 10s passwordsafe > /tmp/start.log 2>&1 || status=$?
-              test "$status" = 124 && test ! -s /tmp/start.log
+              if [ "$status" != 124 ] || [ -s /tmp/start.log ]; then
+                echo "GUI check failed with status $status"
+                grep -E "^(Fontconfig |Traceback |[A-Za-z.]+Error:|.*error while loading shared libraries:)" /tmp/start.log | head -15 || true
+                exit 1
+              fi
             '
       - uses: actions/upload-artifact@v4
         with:

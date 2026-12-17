@@ -27,7 +27,7 @@ Architecture: amd64
 Section: utils
 Priority: optional
 Maintainer: izisatori <chikagonight@users.noreply.github.com>
-Depends: libc6 (>= 2.42), libxcb1, zlib1g, fonts-dejavu-core
+Depends: libc6 (>= 2.42), libxcb1, zlib1g, fonts-dejavu-core, fontconfig-config
 Homepage: https://github.com/chikagonight/password_manager_v2
 Description: Local password manager with an encrypted vault
 CONTROL
