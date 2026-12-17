@@ -6,10 +6,33 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 from password_manager_app import PasswordManagerApp
 from utils.local_api import API_HOST, PASSWORD_PATH, LocalApiServer, configure_tls
 from utils.local_api_client import read_records, read_vault_records
+
+
+@unittest.skipUnless(ssl.HAS_PSK, "requires OpenSSL PSK")
+class ClientConnectionTests(unittest.TestCase):
+    def test_only_reset_during_connect_is_reported_as_tls_failure(self):
+        fixture = "0" * 32 + "." + "0" * 64
+        with patch("http.client.HTTPSConnection") as factory:
+            connection = factory.return_value
+            connection.connect.side_effect = ConnectionResetError
+            with self.assertRaises(ssl.SSLError):
+                read_records(fixture, None)
+            connection.request.assert_not_called()
+            connection.close.assert_called_once()
+
+            connection.connect.side_effect = ConnectionRefusedError
+            with self.assertRaises(ConnectionRefusedError):
+                read_records(fixture, None)
+
+            connection.connect.side_effect = None
+            connection.request.side_effect = ConnectionResetError
+            with self.assertRaises(ConnectionResetError):
+                read_records(fixture, None)
 
 
 @unittest.skipUnless(ssl.HAS_PSK, "requires OpenSSL PSK")

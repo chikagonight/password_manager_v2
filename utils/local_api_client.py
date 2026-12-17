@@ -52,6 +52,12 @@ def _request(
     context.set_psk_client_callback(lambda _hint: (client_id, secret))
     connection = http.client.HTTPSConnection(API_HOST, port, context=context, timeout=5)
     try:
+        # Windows can report a rejected PSK handshake as WSAECONNRESET.
+        # Keep resets after connection establishment as transport errors.
+        try:
+            connection.connect()
+        except ConnectionResetError as exc:
+            raise ssl.SSLError("Соединение сброшено при установке TLS") from exc
         connection.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
         response = connection.getresponse()
         payload = response.read(MAX_RESPONSE_BYTES + 1)
