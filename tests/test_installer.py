@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from constants import APP_NAME
 from install_password_safe import EXECUTABLE_NAME, InstallerError, install_payload, validate_install_dir
+from password_safe.updates import UpdateError
 
 
 class InstallerTests(unittest.TestCase):
@@ -37,6 +38,19 @@ class InstallerTests(unittest.TestCase):
         executable = install_payload(self.payload, destination)
 
         self.assertEqual(b"exe-v1", executable.read_bytes())
+
+    def test_automatic_update_rolls_back_if_new_window_does_not_open(self):
+        destination = self.directory / APP_NAME
+        install_payload(self.payload, destination)
+        (self.payload / EXECUTABLE_NAME).write_bytes(b"exe-v2")
+
+        def failed_launch(executable):
+            self.assertEqual(b"exe-v2", executable.read_bytes())
+            raise UpdateError("startup failed")
+
+        with self.assertRaisesRegex(UpdateError, "startup failed"):
+            install_payload(self.payload, destination, activate=failed_launch)
+        self.assertEqual(b"exe-v1", (destination / EXECUTABLE_NAME).read_bytes())
 
     def test_update_does_not_replace_an_install_containing_portable_data(self):
         destination = self.directory / APP_NAME

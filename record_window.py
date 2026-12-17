@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
-from tkinter import messagebox
+from tkinter import TclError, messagebox
 
 import customtkinter as ctk
 
@@ -14,6 +14,7 @@ from utils.tk_clipboard import protect_password_entry
 class RecordWindow(ctk.CTkToplevel):
     def __init__(self, parent, record: PasswordRecord, password_manager_app: PasswordSafe):
         super().__init__(parent)
+        self.withdraw()
         self.parent_ui = parent
         self.record = record
         self.password_manager_app = password_manager_app
@@ -23,12 +24,20 @@ class RecordWindow(ctk.CTkToplevel):
         self.geometry("480x620")
         self.minsize(440, 540)
         self.transient(parent)
-        self.grab_set()
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(0, weight=1)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self._create_widgets()
-        self.after(50, lambda: self._center_window(parent))
+        self._map_binding = self.bind("<Map>", self._on_map, add="+")
+        self.deiconify()
+
+    def _on_map(self, event) -> None:
+        if event.widget is not self or not self.winfo_viewable():
+            return
+        self.unbind("<Map>", self._map_binding)
+        self._center_window(self.parent_ui)
+        with suppress(TclError):
+            self.grab_set()
 
     def _create_widgets(self) -> None:
         frame = ctk.CTkFrame(self)

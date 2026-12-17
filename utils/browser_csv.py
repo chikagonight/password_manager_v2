@@ -3,12 +3,16 @@ from __future__ import annotations
 import csv
 import io
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from models import PasswordRecord
 from password_safe.domain import ValidationError, normalize_web_url
+from password_safe.ports import ExportRecordsError
+from utils.atomic_file import atomic_write
 
 ProgressCallback = Callable[[int, int, str], None]
 
@@ -40,6 +44,29 @@ PASSWORD_KEYS = ("password", "pass", "login_password", "пароль")
 NOTE_KEYS = ("note", "notes", "comment", "extra", "заметка", "комментарий")
 REALM_KEYS = ("http_realm", "httprealm")
 OTP_KEYS = ("otp_auth", "otpauth", "totp")
+EXPORT_HEADERS = ("name", "url", "username", "password", "note", "service_name")
+
+
+def write_password_csv(
+    destination: Path, records: Iterable[PasswordRecord], *, protected_paths: tuple[Path, ...],
+) -> None:
+    try:
+        target = destination.resolve()
+        if target in {path.resolve() for path in protected_paths}:
+            raise ExportRecordsError("Выберите отдельный CSV-файл для экспорта паролей")
+        if destination.suffix.lower() != ".csv" or target.suffix.lower() != ".csv":
+            raise ExportRecordsError("Выберите файл с расширением .csv")
+        output = io.StringIO(newline="")
+        writer = csv.writer(output)
+        writer.writerow(EXPORT_HEADERS)
+        for record in records:
+            writer.writerow((
+                record.record_name, record.url_link_service, record.login, record.password, record.note,
+                record.service_name,
+            ))
+        atomic_write(destination, output.getvalue().encode("utf-8-sig"))
+    except (OSError, UnicodeError, csv.Error):
+        raise ExportRecordsError("Не удалось сохранить CSV. Проверьте доступ к выбранной папке и файлу.") from None
 
 
 def read_browser_csv(path: Path, progress_callback: ProgressCallback | None = None) -> BrowserCsvData:
@@ -60,10 +87,10 @@ def read_browser_csv(path: Path, progress_callback: ProgressCallback | None = No
 
 
 def _parse_browser_export(text: str) -> BrowserCsvData:
-    try:
-        dialect = csv.Sniffer().sniff(text[:16_384], delimiters=",;\t")
-    except csv.Error:
-        dialect = csv.excel
+    dialect = csv.excel
+    if not text.startswith(",".join(EXPORT_HEADERS) + "\r\n"):
+        with suppress(csv.Error):
+            dialect = csv.Sniffer().sniff(text[:16_384], delimiters=",;\t")
 
     reader = csv.DictReader(
         io.StringIO(text, newline=""), dialect=dialect, doublequote=True, skipinitialspace=False, strict=True
@@ -110,11 +137,12 @@ def _parse_browser_export(text: str) -> BrowserCsvData:
         except ValidationError as exc:
             raise BrowserCsvError(f"Строка {reader.line_num}: {exc}") from None
         name = _first_value(row, NAME_KEYS) or realm or hostname or login or "Без названия"
+        service_name = row["service_name"] if source_format == "passwordSafe" else name
 
         output.append(
             {
                 "record_name": name,
-                "service_name": name,
+                "service_name": service_name,
                 "login": login,
                 "password": row[password_header],
                 "url_link_service": url,
@@ -149,6 +177,8 @@ def _first_value(row: dict[str, str], keys: tuple[str, ...]) -> str:
 
 
 def _detect_source(headers: set[str]) -> str:
+    if headers == set(EXPORT_HEADERS):
+        return "passwordSafe"
     if "httprealm" in headers or "timepasswordchanged" in headers:
         return "Firefox"
     if "otpauth" in headers or ("title" in headers and "notes" in headers):

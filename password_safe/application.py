@@ -1,8 +1,11 @@
 """Use cases: own session state and coordinate the outbound ports."""
 
-from collections.abc import Callable
-from dataclasses import replace
+import secrets
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from threading import RLock
 
 from models import PasswordRecord, utc_now
 from password_safe.domain import (
@@ -13,26 +16,96 @@ from password_safe.domain import (
     normalize_web_url,
     record_fields,
     validate_master_password,
+    validate_pegboard_extension_id,
+    web_origin,
 )
 from password_safe.ports import (
     CsvImportData,
+    CsvWriter,
+    ExportRecordsError,
     ImportRecordsError,
     LegacyRecordsPort,
     LegacySnapshot,
     MigrationIncomplete,
     PasswordChangeResult,
+    PegboardRegistrationPlan,
+    PegboardRegistryPort,
     ProgressCallback,
     SettingsPort,
+    UpdateDownloadPort,
+    UpdateInstallPort,
     VaultError,
     VaultLockedError,
     VaultPort,
 )
+from password_safe.updates import Release, UpdateError, version_key
+
+MAX_EXTERNAL_RECORDS = 32
+MAX_VAULT_PAGE_SIZE = 100
+
+
+class RegisterPegboard:
+    def __init__(self, registry: PegboardRegistryPort, default_profile: Path):
+        self._registry = registry
+        self.default_profile = default_profile
+
+    def prepare(self, chrome_data: str, extension_id: str) -> PegboardRegistrationPlan:
+        validate_pegboard_extension_id(extension_id)
+        try:
+            profile = Path(chrome_data).expanduser() if chrome_data else self.default_profile
+        except RuntimeError:
+            raise ValidationError("Не удалось определить домашний каталог в указанном пути.") from None
+        if not profile.is_absolute():
+            raise ValidationError("Укажите абсолютный путь к каталогу данных Chrome.")
+        return self._registry.inspect(profile, extension_id)
+
+    def register(self, plan: PegboardRegistrationPlan, *, replace_existing: bool = False) -> bool:
+        if plan.matches:
+            return False
+        if plan.revision is not None and not replace_existing:
+            raise ValidationError("Подтвердите замену существующей регистрации.")
+        self._registry.write(plan)
+        return True
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalClient:
+    name: str
+    key: bytes = field(repr=False)
+    records: dict[str, tuple[str, str, int]] | None = field(repr=False)
+
+    @property
+    def full_vault(self) -> bool:
+        return self.records is None
+
+
+class InstallUpdate:
+    def __init__(
+        self, current_version: str, download: UpdateDownloadPort, installer: UpdateInstallPort,
+        *, artifact_name: Callable[[str], str] | None = None,
+    ):
+        self._current_version = current_version
+        self._download = download
+        self._installer = installer
+        self._artifact_name = artifact_name
+
+    def run(self, release: Release, progress: ProgressCallback) -> None:
+        if version_key(release.tag) <= version_key(self._current_version):
+            raise UpdateError("Можно установить только более новую версию.")
+        if not release.has_installer or not release.sha256:
+            raise UpdateError("В метаданных сборки отсутствует контрольная сумма SHA-256.")
+        with self._download.workspace() as workspace:
+            artifact = workspace / (self._artifact_name(release.tag) if self._artifact_name else "download")
+            self._download.download(release.tag, release.sha256, artifact, progress)
+            progress(0, 0, "Подготовка установки…")
+            self._installer.schedule(artifact)
 
 
 class PasswordSafe:
     def __init__(
         self, *, vault: VaultPort, settings: SettingsPort, legacy: LegacyRecordsPort, migration_backup: Path,
         csv_reader: Callable[[Path, ProgressCallback | None], CsvImportData],
+        csv_writer: CsvWriter,
         browser: Callable[[str], None], generator: Callable[[int | str], str | None],
     ):
         self._vault = vault
@@ -40,10 +113,14 @@ class PasswordSafe:
         self._legacy = legacy
         self._migration_backup = migration_backup
         self._read_csv = csv_reader
+        self._write_csv = csv_writer
         self._browser = browser
         self._generate = generator
         self.settings = settings.load()
         self._records: list[PasswordRecord] = []
+        self._external_lock = RLock()
+        self._external_clients: dict[str, ExternalClient] = {}
+        self._external_paused = False
 
     @property
     def is_locked(self) -> bool:
@@ -123,13 +200,139 @@ class PasswordSafe:
         return len(self._records)
 
     def lock(self) -> None:
-        self._vault.lock()
-        self._clear_records()
+        with self._external_lock:
+            self._external_clients.clear()
+            self._vault.lock()
+            self._clear_records()
+
+    def external_record_choices(self) -> list[tuple[str, str, str, str]]:
+        self._require_unlocked()
+        choices = []
+        for record in self._records:
+            with suppress(ValidationError):
+                web_origin(record.url_link_service)
+                choices.append((record.id, record.record_name, record.login, record.url_link_service))
+        return choices
+
+    def create_external_key(
+        self, name: str, record_ids: tuple[str, ...] = (), *, full_vault: bool = False,
+    ) -> str:
+        with self._external_lock:
+            self._require_external_access()
+            name = name.strip()
+            if not name or len(name) > 80:
+                raise ValidationError("Укажите название приложения длиной до 80 символов")
+            records = None
+            if not full_vault:
+                if not 1 <= len(record_ids) <= MAX_EXTERNAL_RECORDS:
+                    raise ValidationError(f"Выберите от 1 до {MAX_EXTERNAL_RECORDS} записей")
+                records = {
+                    record_id: web_origin(self._find_record(record_id).url_link_service)
+                    for record_id in record_ids
+                }
+            client_id = secrets.token_hex(16)
+            key = secrets.token_bytes(32)
+            self._external_clients[client_id] = ExternalClient(name, key, records)
+            return f"{client_id}.{key.hex()}"
+
+    def external_clients(self) -> list[tuple[str, str, bool]]:
+        with self._external_lock:
+            return [
+                (client_id, client.name, client.full_vault)
+                for client_id, client in self._external_clients.items()
+            ]
+
+    def revoke_external_key(self, client_id: str) -> None:
+        with self._external_lock:
+            self._external_clients.pop(client_id, None)
+
+    def pause_external_access(self, paused: bool) -> None:
+        with self._external_lock:
+            self._external_paused = paused
+
+    def external_key_for(self, client_id: str) -> bytes:
+        with self._external_lock:
+            if self.is_locked or self._external_paused or not self.settings["external_api_enabled"]:
+                return b""
+            client = self._external_clients.get(client_id)
+            return client.key if client else b""
+
+    @contextmanager
+    def external_read(
+        self, client_id: str, site: str | None, record_id: str | None,
+    ) -> Iterator[dict[str, object] | None]:
+        # Hold the same guard through the bounded response write and session state changes.
+        with self._external_lock:
+            client = self._require_external_client(client_id)
+            if site is None:
+                if not client.full_vault:
+                    raise PermissionError
+                record = next((record for record in self._records if record.id == record_id), None)
+                yield {"password": record.password} if record else None
+                return
+            origin = web_origin(site)
+            matches = []
+            for record in self._records:
+                if client.records is not None and client.records.get(record.id) != origin:
+                    continue
+                with suppress(ValidationError):
+                    if web_origin(record.url_link_service) == origin:
+                        matches.append(record)
+            if record_id is None:
+                yield {"records": [
+                    {"id": record.id, "name": record.record_name, "login": record.login}
+                    for record in matches
+                ]}
+            else:
+                record = next((record for record in matches if record.id == record_id), None)
+                yield {"password": record.password} if record else None
+
+    @contextmanager
+    def external_vault_page(
+        self, client_id: str, offset: int, limit: int, include_passwords: bool,
+    ) -> Iterator[dict[str, object]]:
+        with self._external_lock:
+            if not self._require_external_client(client_id).full_vault:
+                raise PermissionError
+            if (
+                type(offset) is not int or offset < 0
+                or type(limit) is not int or not 1 <= limit <= MAX_VAULT_PAGE_SIZE
+                or type(include_passwords) is not bool
+            ):
+                raise ValidationError("Некорректные параметры страницы хранилища")
+            end = offset + limit
+            records = []
+            for record in self._records[offset:end]:
+                item = {
+                    "id": record.id, "name": record.record_name,
+                    "login": record.login, "site": record.url_link_service,
+                }
+                if include_passwords:
+                    item["password"] = record.password
+                records.append(item)
+            yield {"records": records, "next_offset": end if end < len(self._records) else None}
+
+    def _require_external_client(self, client_id: str) -> ExternalClient:
+        self._require_external_access()
+        client = self._external_clients.get(client_id)
+        if client is None:
+            raise PermissionError
+        return client
+
+    def _require_external_access(self) -> None:
+        self._require_unlocked()
+        if self._external_paused or not self.settings["external_api_enabled"]:
+            raise PermissionError
 
     def _clear_records(self) -> None:
         for record in self._records:
             record.password = record.note = ""
         self._records.clear()
+
+    @property
+    def record_count(self) -> int:
+        self._require_unlocked()
+        return len(self._records)
 
     def get_records(self, query: str = "") -> list[PasswordRecord]:
         self._require_unlocked()
@@ -186,7 +389,8 @@ class PasswordSafe:
 
     def _commit(self, candidate: list[PasswordRecord]) -> None:
         self._vault.save(candidate)
-        self._records = candidate
+        with self._external_lock:
+            self._records = candidate
 
     def password_generate(self, length_password: int | str) -> str:
         generated = self._generate(length_password)
@@ -227,6 +431,13 @@ class PasswordSafe:
         self._commit([*imported, *self._records])
         return len(imported)
 
+    def export_records_to_csv(self, destination: Path | str) -> int:
+        records = self.get_records()
+        if not records:
+            raise ExportRecordsError("В хранилище нет записей для экспорта")
+        self._write_csv(Path(destination), records)
+        return len(records)
+
     def export_encrypted_backup(self, destination: Path | str) -> Path:
         self._require_unlocked()
         return self._vault.create_backup(Path(destination))
@@ -236,10 +447,12 @@ class PasswordSafe:
     ) -> None:
         if not master_password:
             raise ValidationError("Введите мастер-пароль резервной копии")
-        self._vault.restore_backup(
-            master_password, Path(source) if source is not None else None, replace_existing=replace_existing,
-        )
-        self._clear_records()
+        with self._external_lock:
+            self._vault.restore_backup(
+                master_password, Path(source) if source is not None else None, replace_existing=replace_existing,
+            )
+            self._external_clients.clear()
+            self._clear_records()
 
     def change_master_password(
         self, current_password: str, new_password: str, repeat_password: str,
@@ -255,7 +468,10 @@ class PasswordSafe:
         if type(value) is not type(settings[key]) or value != settings[key]:
             raise ValidationError("Недопустимое значение настройки")
         self._settings.save_all(settings)
-        self.settings = settings
+        with self._external_lock:
+            self.settings = settings
+            if not settings["external_api_enabled"]:
+                self._external_clients.clear()
 
     def open_url(self, value: str) -> None:
         url = normalize_web_url(value)

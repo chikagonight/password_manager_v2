@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from password_manager_app import ImportRecordsError, PasswordManagerApp, ValidationError
+from password_safe.ports import ExportRecordsError, VaultLockedError
 from utils.vault_store import VaultAuthenticationError, VaultError, VaultStore
 
 MASTER_PASSWORD = "correct horse battery staple"
@@ -300,6 +301,44 @@ class PasswordManagerAppTests(unittest.TestCase):
         self.assertEqual(2, len(VaultStore(pre_restore).unlock(MASTER_PASSWORD)))
         self.app.unlock(MASTER_PASSWORD)
         self.assertEqual([first.id], [record.id for record in self.app.get_records()])
+
+    def test_csv_export_round_trip_preserves_entry_fields(self):
+        self.create_vault()
+        value = '  тестовое значение,"строка"\r\nконец  '
+        self.app.save_record(
+            "Рабочая почта", "Почтовый сервис", "user@example.test", value, value,
+            "https://example.test", 'Заметка, "строка"\nПродолжение',
+        )
+        self.app.save_record("Пустые поля", "", "", "", "")
+        before = self.app.store.path.read_bytes()
+        path = self.directory / "export.csv"
+
+        self.assertEqual(2, self.app.export_records_to_csv(path))
+        self.assertTrue(before == self.app.store.path.read_bytes())
+        imported = PasswordManagerApp(data_dir=self.directory / "imported", legacy_records_path=self.legacy_path)
+        self.addCleanup(imported.lock)
+        imported.create_vault(MASTER_PASSWORD, MASTER_PASSWORD)
+        self.assertEqual(2, imported.import_records_from_csv(path))
+        fields = ("record_name", "service_name", "login", "password", "url_link_service", "note")
+        for original, restored in zip(self.app.get_records(), imported.get_records(), strict=True):
+            self.assertTrue(all(getattr(original, field) == getattr(restored, field) for field in fields))
+
+    def test_csv_export_requires_unlocked_nonempty_vault(self):
+        path = self.directory / "export.csv"
+        with self.assertRaises(VaultLockedError):
+            self.app.export_records_to_csv(path)
+        self.create_vault()
+        with self.assertRaises(ExportRecordsError):
+            self.app.export_records_to_csv(path)
+        self.assertFalse(path.exists())
+
+    def test_csv_export_rejects_vault_destination(self):
+        self.create_vault()
+        self.save_record()
+        before = self.app.store.path.read_bytes()
+        with self.assertRaises(ExportRecordsError):
+            self.app.export_records_to_csv(self.app.store.path)
+        self.assertTrue(before == self.app.store.path.read_bytes())
 
     def test_change_master_password(self):
         self.create_vault()

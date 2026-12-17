@@ -1,32 +1,42 @@
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import customtkinter as ctk
 
 from constants import APP_TITLE
 from models import PasswordRecord
-from password_safe.application import PasswordSafe
+from password_safe.application import PasswordSafe, RegisterPegboard
 from password_safe.domain import (
     MAX_GENERATED_PASSWORD_LENGTH,
     MIN_GENERATED_PASSWORD_LENGTH,
     MIN_MASTER_PASSWORD_LENGTH,
 )
-from password_safe.ports import ImportRecordsError, MigrationIncomplete, PasswordClipboard, ValidationError, VaultError
-from password_safe.updates import SETUP_FILENAME, Release, UpdateError
+from password_safe.ports import (
+    ExportRecordsError,
+    ImportRecordsError,
+    MigrationIncomplete,
+    PasswordClipboard,
+    ProgressCallback,
+    ValidationError,
+    VaultError,
+)
+from password_safe.updates import DEB_PACKAGE, LINUX_FILENAME, SETUP_FILENAME, Release, UpdateError
 from password_safe.version import APP_VERSION
 from record_window import RecordWindow
-from ui_compat import configure_stable_windows_dpi
+from ui_compat import configure_linux_scaling, configure_stable_windows_dpi
+from utils.external_api_ui import ExternalApiWindow
+from utils.local_api import API_HOST, LocalApiServer
 from utils.tk_clipboard import protect_password_entry
 
 configure_stable_windows_dpi()
 
-RECORDS_BATCH_SIZE = 20
 SEARCH_DEBOUNCE_MS = 180
 OUTLINE_BUTTON_STYLE = {
     "fg_color": "transparent",
@@ -43,15 +53,29 @@ class Ui(ctk.CTk):
         clipboard_factory: Callable[[Ui], PasswordClipboard] | None = None,
         check_updates: Callable[[], Release | None] | None = None,
         releases_url: str = "",
+        install_update: Callable[[Release, ProgressCallback], None] | None = None,
+        update_asset_name: str = SETUP_FILENAME,
+        local_api: LocalApiServer | None = None,
+        register_pegboard: RegisterPegboard | None = None,
     ):
         self.password_manager_app = password_manager_app
         self._data_dir = data_dir
         self._clipboard_factory = clipboard_factory
         self._check_updates = check_updates
         self._releases_url = releases_url
+        self._install_update = install_update
+        self._update_asset_name = update_asset_name
+        self._local_api = local_api
+        self._register_pegboard = register_pegboard
+        self._external_api_window: ExternalApiWindow | None = None
+        self._installing_update = False
         ctk.set_default_color_theme("dark-blue")
         ctk.set_appearance_mode(str(self.password_manager_app.settings["theme"]))
+        linux_dpi = configure_linux_scaling()
         super().__init__()
+        if linux_dpi is not None and self.tk.call("tk", "windowingsystem") == "x11":
+            # Match Tk's point-to-pixel conversion to Xft before creating any widgets.
+            self.tk.call("tk", "scaling", linux_dpi / 72)
 
         self.title(f"{APP_TITLE} {APP_VERSION}")
         self.geometry("600x760")
@@ -64,9 +88,6 @@ class Ui(ctk.CTk):
         self._status_job: str | None = None
         self._search_job: str | None = None
         self._clipboard: PasswordClipboard | None = None
-        self._record_results: list[PasswordRecord] = []
-        self._rendered_record_count = 0
-        self._load_more_button: ctk.CTkButton | None = None
         self._import_running = False
         self._import_poll_job: str | None = None
         self._import_queue: queue.Queue[tuple] = queue.Queue()
@@ -81,9 +102,6 @@ class Ui(ctk.CTk):
     def show_lock_screen(self) -> None:
         self._cancel_lock_timer()
         self._cancel_search_refresh()
-        self._record_results.clear()
-        self._rendered_record_count = 0
-        self._load_more_button = None
         if self._focus_job:
             self.after_cancel(self._focus_job)
             self._focus_job = None
@@ -99,14 +117,14 @@ class Ui(ctk.CTk):
         container.grid_columnconfigure(0, weight=1)
 
         is_existing = self.password_manager_app.vault_exists
-        heading = "Разблокировать хранилище" if is_existing else "Создать безопасное хранилище"
+        heading = "Разблокировать хранилище" if is_existing else "Создать хранилище"
         description = (
             "Введите мастер-пароль."
             if is_existing
             else f"Минимум {MIN_MASTER_PASSWORD_LENGTH} символов. Лучше выбрать длинную фразу из нескольких "
             "случайных слов. Забытый мастер-пароль восстановить нельзя."
         )
-        ctk.CTkLabel(container, text=heading, font=ctk.CTkFont(size=24, weight="bold")).grid(
+        ctk.CTkLabel(container, text=heading, font=ctk.CTkFont(size=24, weight="bold"), wraplength=360).grid(
             row=0, column=0, padx=24, pady=(28, 8), sticky="ew"
         )
         ctk.CTkLabel(container, text=description, wraplength=400).grid(
@@ -261,11 +279,54 @@ class Ui(ctk.CTk):
         self.records_count_label = ctk.CTkLabel(search_frame, text="", text_color="gray60", height=16)
         self.records_count_label.grid(row=1, column=0, columnspan=2, pady=(1, 0), sticky="e")
 
-        self.records_field = ctk.CTkScrollableFrame(self.records_tab, border_width=1)
-        self.records_field.grid(row=1, column=0, padx=5, pady=(3, 5), sticky="nsew")
-        self.records_field.grid_columnconfigure(0, weight=1)
-        self._record_name_font = ctk.CTkFont(size=15, weight="bold")
-        self._record_action_font = ctk.CTkFont(size=12)
+        table_frame = ctk.CTkFrame(self.records_tab, fg_color="transparent")
+        table_frame.grid(row=1, column=0, padx=5, pady=(3, 5), sticky="nsew")
+        table_frame.grid_columnconfigure(0, weight=1)
+        table_frame.grid_rowconfigure(0, weight=1)
+        self.records_table = ttk.Treeview(
+            table_frame, columns=("name", "service", "login"), show="headings",
+            selectmode="browse", style="Records.Treeview",
+        )
+        self.records_table.grid(row=0, column=0, sticky="nsew")
+        for column, title, width in (
+            ("name", "Запись", 180), ("service", "Сервис", 135), ("login", "Логин", 140),
+        ):
+            self.records_table.heading(column, text=title)
+            self.records_table.column(column, width=width, minwidth=60)
+        scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self.records_table.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.records_table.configure(yscrollcommand=scrollbar.set)
+        self.records_table.bind("<<TreeviewSelect>>", self._update_record_actions)
+        self.records_table.bind("<Return>", self._open_selected_record)
+        self.records_table.bind("<Double-1>", self._open_clicked_record)
+        self._style_records_table()
+
+        actions = ctk.CTkFrame(self.records_tab, fg_color="transparent")
+        actions.grid(row=2, column=0, padx=5, pady=(0, 5), sticky="ew")
+        self._record_buttons = {}
+        for column, (action, title, command) in enumerate((
+            ("login", "Копировать логин", lambda: self._copy_selected_field("login", "Логин")),
+            ("password", "Копировать пароль", lambda: self._copy_selected_field("password", "Пароль")),
+            ("open", "Открыть", self._open_selected_record),
+        )):
+            actions.grid_columnconfigure(column, weight=1, uniform="record-actions")
+            button = ctk.CTkButton(actions, text=title, command=command, state="disabled", width=0)
+            button.grid(row=0, column=column, padx=2, sticky="ew")
+            self._record_buttons[action] = button
+
+    def _style_records_table(self) -> None:
+        dark = ctk.get_appearance_mode() == "Dark"
+        background, foreground = ("#242424", "#f2f2f2") if dark else ("#ffffff", "#202020")
+        style = ttk.Style(self)
+        style.configure("Records.Treeview", background=background, fieldbackground=background,
+                        foreground=foreground, rowheight=max(24, self.winfo_pixels("18p")))
+        style.map("Records.Treeview", background=[("selected", "#245589")],
+                  foreground=[("selected", "#ffffff")])
+        # Native Tk themes draw their own heading backgrounds.
+        if style.theme_use() in {"alt", "clam", "classic", "default"}:
+            style.configure("Records.Treeview.Heading", foreground=foreground,
+                            background="#383838" if dark else "#e8e8e8")
+            style.map("Records.Treeview.Heading", background=[("active", "#474747" if dark else "#d7d7d7")])
 
     def _create_record_form(self) -> None:
         self.create_tab.grid_columnconfigure(0, weight=1)
@@ -361,7 +422,10 @@ class Ui(ctk.CTk):
         )
 
         ctk.CTkButton(panel, text="Импортировать CSV", command=self.import_csv).grid(
-            row=2, column=0, columnspan=2, padx=10, pady=3, sticky="ew"
+            row=2, column=0, padx=(10, 5), pady=3, sticky="ew"
+        )
+        ctk.CTkButton(panel, text="Экспортировать CSV", command=self.export_csv).grid(
+            row=2, column=1, padx=(5, 10), pady=3, sticky="ew"
         )
         ctk.CTkButton(panel, text="Сохранить зашифрованную копию", command=self.export_backup).grid(
             row=3, column=0, columnspan=2, padx=10, pady=3, sticky="ew"
@@ -393,6 +457,69 @@ class Ui(ctk.CTk):
             ctk.CTkLabel(
                 panel, text=f"Данные: {self._data_dir}", wraplength=480, text_color="gray60",
             ).grid(row=10, column=0, columnspan=2, padx=10, pady=(8, 6), sticky="w")
+        if self._local_api is not None:
+            self._create_external_api_settings(panel)
+
+    def _create_external_api_settings(self, panel: ctk.CTkFrame) -> None:
+        self._api_switch = ctk.CTkSwitch(panel, text="Локальный API", command=self._toggle_external_api)
+        self._api_switch.grid(row=11, column=0, padx=10, pady=5, sticky="w")
+        self._api_button = ctk.CTkButton(panel, text="Внешние приложения", command=self._open_external_api_window)
+        self._api_button.grid(row=11, column=1, padx=10, pady=5, sticky="ew")
+        self._api_status = ctk.CTkLabel(panel, text="", wraplength=460, justify="left")
+        self._api_status.grid(row=12, column=0, columnspan=2, padx=10, pady=(0, 5), sticky="w")
+        if self.password_manager_app.settings["external_api_enabled"]:
+            self._api_switch.select()
+            try:
+                self._local_api.start()
+            except OSError:
+                self._update_api_status("API не запустился. Проверьте поддержку TLS-PSK и доступность порта.")
+                return
+        self._update_api_status()
+
+    def _toggle_external_api(self) -> None:
+        enabled = bool(self._api_switch.get())
+        try:
+            if enabled:
+                self._local_api.start()
+            self.password_manager_app.save_setting("external_api_enabled", enabled)
+        except OSError:
+            if enabled:
+                self._local_api.stop()
+                self._api_switch.deselect()
+            else:
+                self._api_switch.select()
+            self._update_api_status("Не удалось применить настройку API. Проверьте порт, TLS-PSK и каталог данных.")
+            return
+        if not enabled:
+            self._stop_external_api()
+        self._update_api_status()
+
+    def _update_api_status(self, error: str = "") -> None:
+        endpoint = self._api_endpoint()
+        self._api_button.configure(state="normal" if endpoint or self._register_pegboard else "disabled")
+        self._api_status.configure(text=error or endpoint or "API выключен")
+        if self._external_api_window is not None and self._external_api_window.winfo_exists():
+            self._external_api_window.set_endpoint(endpoint)
+
+    def _api_endpoint(self) -> str:
+        port = self._local_api.port
+        return f"https://{API_HOST}:{port}" if port else ""
+
+    def _open_external_api_window(self) -> None:
+        if self._external_api_window is not None and self._external_api_window.winfo_exists():
+            self._external_api_window.focus()
+            return
+        self._external_api_window = ExternalApiWindow(
+            self, self.password_manager_app, self._api_endpoint(), self.copy_to_clipboard,
+            register_pegboard=self._register_pegboard,
+        )
+
+    def _stop_external_api(self) -> None:
+        if self._local_api is not None:
+            self._local_api.stop()
+        if self._external_api_window is not None and self._external_api_window.winfo_exists():
+            self._external_api_window.destroy()
+        self._external_api_window = None
 
     def _start_update_check(self) -> None:
         check_updates = self._check_updates
@@ -432,42 +559,116 @@ class Ui(ctk.CTk):
             url = self._releases_url
             text = f"{result}\n\nОткрыть список релизов в браузере?"
         else:
+            version = f"Доступна версия {result.tag}. У вас установлена {APP_VERSION}."
+            if self._install_update is not None and result.sha256:
+                authorization = (
+                    " Ubuntu может запросить права администратора." if self._update_asset_name == DEB_PACKAGE else ""
+                )
+                if messagebox.askyesno(
+                    title, f"{version}\n\nСкачать, проверить и установить обновление? "
+                    f"Приложение заблокируется и перезапустится после установки.{authorization}", parent=self,
+                ):
+                    self._download_update(result)
+                return
             url = result.page_url
-            text = (
-                f"Доступна версия {result.tag}. У вас установлена {APP_VERSION}.\n\n"
-                f"Скачайте {SETUP_FILENAME} со страницы релиза, закройте passwordSafe "
-                "и запустите установщик. При установке выберите текущую папку приложения.\n\n"
-                "Открыть страницу релиза в браузере?"
-            )
+            if self._update_asset_name == LINUX_FILENAME:
+                instruction = (
+                    f"Скачайте {LINUX_FILENAME}, закройте passwordSafe и распакуйте архив в новую папку."
+                )
+            elif self._update_asset_name == DEB_PACKAGE:
+                instruction = "Скачайте DEB для вашей версии Ubuntu и откройте его в системном установщике."
+            else:
+                instruction = (
+                    f"Скачайте {SETUP_FILENAME}, закройте passwordSafe и запустите установщик. "
+                    "Выберите текущую папку приложения."
+                )
+            text = f"{version}\n\n{instruction}\n\nОткрыть страницу релиза в браузере?"
         if url and messagebox.askyesno(title, text, parent=self):
             try:
                 self.password_manager_app.open_url(url)
             except ValidationError as exc:
                 messagebox.showerror(title, str(exc), parent=self)
 
+    def _download_update(self, release: Release) -> None:
+        install = self._install_update
+        if install is None or self._installing_update or self._import_running:
+            return
+        self.lock_now()
+        self._installing_update = True
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("Обновление passwordSafe")
+        dialog.transient(self)
+        dialog.grab_set()
+        dialog.protocol("WM_DELETE_WINDOW", lambda: None)
+        status = ctk.CTkLabel(dialog, text="Подключение к GitHub…", width=340)
+        status.pack(padx=18, pady=(16, 8))
+        bar = ctk.CTkProgressBar(dialog, mode="indeterminate")
+        bar.pack(fill="x", padx=18, pady=(0, 16))
+        bar.start()
+        events: queue.Queue[tuple[int, int, str] | Exception | None] = queue.Queue()
+
+        def worker() -> None:
+            try:
+                install(release, lambda current, total, phase: events.put((current, total, phase)))
+            except UpdateError as exc:
+                events.put(exc)
+            except Exception:
+                logging.exception("Could not stage the application update.")
+                events.put(UpdateError("Не удалось подготовить установку. Проверьте доступ к папке приложения."))
+            else:
+                events.put(None)
+
+        def poll() -> None:
+            while not events.empty():
+                event = events.get_nowait()
+                if event is None or isinstance(event, Exception):
+                    bar.stop()
+                    dialog.destroy()
+                    self._installing_update = False
+                    if event is None:
+                        self.on_close()
+                    else:
+                        messagebox.showerror("Не удалось обновить", str(event), parent=self)
+                    return
+                current, total, phase = event
+                if phase == "Подготовка установки…" and self._update_asset_name == DEB_PACKAGE:
+                    phase = "Установка DEB. При запросе Ubuntu подтвердите права администратора."
+                status.configure(text=f"{phase}: {current * 100 // total}%" if total else phase)
+                if total:
+                    bar.stop()
+                    bar.configure(mode="determinate")
+                    bar.set(current / total)
+                elif bar.cget("mode") != "indeterminate":
+                    bar.configure(mode="indeterminate")
+                    bar.start()
+            self.after(80, poll)
+
+        threading.Thread(target=worker, name="install-update", daemon=True).start()
+        self.after(80, poll)
+
     def refresh_records(self) -> None:
-        if self.password_manager_app.is_locked or not hasattr(self, "records_field"):
+        if self.password_manager_app.is_locked or not hasattr(self, "records_table"):
             return
         self._cancel_search_refresh()
-        for child in self.records_field.winfo_children():
-            child.destroy()
-        query = self.search_records_input.get() if hasattr(self, "search_records_input") else ""
-        has_query = bool(query.strip())
-        all_records = self.password_manager_app.get_records()
-        self._record_results = self.password_manager_app.get_records(query) if has_query else all_records
-        total_count = len(all_records)
-        result_count = len(self._record_results)
-        count_text = f"Найдено: {result_count} из {total_count}" if has_query else f"Всего записей: {total_count}"
-        self.records_count_label.configure(text=count_text)
-        self._rendered_record_count = 0
-        self._load_more_button = None
-        if not self._record_results:
-            text = "Ничего не найдено" if has_query else "Пока нет сохранённых записей"
-            ctk.CTkLabel(self.records_field, text=text, text_color="gray60").grid(
-                row=0, column=0, padx=15, pady=30
-            )
-            return
-        self._append_record_batch()
+        table = self.records_table
+        selected = table.selection()
+        query = self.search_records_input.get().strip()
+        records = self.password_manager_app.get_records(query)
+        count = len(records)
+        if query:
+            text = f"Найдено: {count} из {self.password_manager_app.record_count}"
+        else:
+            text = f"Всего записей: {count}" if count else "Пока нет сохранённых записей"
+        self.records_count_label.configure(text=text)
+
+        table.delete(*table.get_children())
+        for record in records:
+            table.insert("", "end", iid=record.id, values=(record.record_name, record.service_name, record.login))
+        if selected and table.exists(selected[0]):
+            table.selection_set(selected[0])
+            table.focus(selected[0])
+            table.see(selected[0])
+        self._update_record_actions()
 
     def _schedule_records_refresh(self, _event=None) -> None:
         self._cancel_search_refresh()
@@ -482,73 +683,40 @@ class Ui(ctk.CTk):
             self.after_cancel(self._search_job)
             self._search_job = None
 
-    def _append_record_batch(self) -> None:
-        if self.password_manager_app.is_locked or not hasattr(self, "records_field"):
-            return
-        if self._load_more_button is not None and self._load_more_button.winfo_exists():
-            self._load_more_button.destroy()
-        self._load_more_button = None
+    def _selected_record(self) -> PasswordRecord | None:
+        if self.password_manager_app.is_locked:
+            return None
+        selected = self.records_table.selection()
+        if selected:
+            with suppress(ValidationError):
+                return self.password_manager_app.get_record(selected[0])
+        return None
 
-        start = self._rendered_record_count
-        end = min(start + RECORDS_BATCH_SIZE, len(self._record_results))
-        for row, record in enumerate(self._record_results[start:end], start=start):
-            self._create_record_card(row, record)
-        self._rendered_record_count = end
+    def _update_record_actions(self, _event=None) -> None:
+        record = self._selected_record()
+        for action, enabled in (
+            ("open", record is not None),
+            ("login", bool(record and record.login)),
+            ("password", bool(record and record.password)),
+        ):
+            self._record_buttons[action].configure(state="normal" if enabled else "disabled")
 
-        if end < len(self._record_results):
-            self._load_more_button = ctk.CTkButton(
-                self.records_field,
-                text=f"Показать ещё  ·  {end} из {len(self._record_results)}",
-                command=self._append_record_batch,
-                height=30,
-                border_width=1,
-                **OUTLINE_BUTTON_STYLE,
-            )
-            self._load_more_button.grid(row=end, column=0, padx=2, pady=5, sticky="ew")
+    def _copy_selected_field(self, field: str, label: str) -> None:
+        record = self._selected_record()
+        if record:
+            value = getattr(record, field)
+            if value:
+                self.copy_to_clipboard(value, label)
 
-    def _create_record_card(self, row: int, record: PasswordRecord) -> None:
-        card = ctk.CTkFrame(self.records_field, border_width=1)
-        card.grid(row=row, column=0, padx=2, pady=2, sticky="ew")
-        card.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(card, text=record.record_name, font=self._record_name_font, height=22).grid(
-            row=0, column=0, padx=10, pady=(5, 0), sticky="w"
-        )
-        details = "  •  ".join(value for value in (record.service_name, record.login) if value)
-        ctk.CTkLabel(card, text=details or "Поля не заполнены", text_color="gray60", height=22).grid(
-            row=1, column=0, padx=10, pady=(0, 3), sticky="w"
-        )
+    def _open_selected_record(self, _event=None) -> None:
+        record = self._selected_record()
+        if record:
+            self.open_record(record)
 
-        actions = ctk.CTkFrame(card, fg_color="transparent")
-        actions.grid(row=2, column=0, padx=8, pady=(0, 5), sticky="ew")
-        for column in range(3):
-            actions.grid_columnconfigure(column, weight=1, uniform="record-actions")
-        ctk.CTkButton(
-            actions,
-            text="Копировать логин",
-            command=lambda item=record: self.copy_to_clipboard(item.login, "Логин"),
-            state="normal" if record.login else "disabled",
-            height=28,
-            font=self._record_action_font,
-            border_width=1,
-            **OUTLINE_BUTTON_STYLE,
-        ).grid(row=0, column=0, padx=(0, 3), sticky="ew")
-        ctk.CTkButton(
-            actions,
-            text="Копировать пароль",
-            command=lambda item=record: self.copy_to_clipboard(item.password, "Пароль"),
-            state="normal" if record.password else "disabled",
-            height=28,
-            font=self._record_action_font,
-            border_width=1,
-            **OUTLINE_BUTTON_STYLE,
-        ).grid(row=0, column=1, padx=3, sticky="ew")
-        ctk.CTkButton(
-            actions,
-            text="Открыть",
-            command=lambda item=record: self.open_record(item),
-            height=28,
-            font=self._record_action_font,
-        ).grid(row=0, column=2, padx=(3, 0), sticky="ew")
+    def _open_clicked_record(self, event) -> None:
+        if self.records_table.identify_region(event.x, event.y) == "cell":
+            self.records_table.selection_set(self.records_table.identify_row(event.y))
+            self._open_selected_record()
 
     def open_record(self, record) -> None:
         self._close_record_window()
@@ -669,6 +837,32 @@ class Ui(ctk.CTk):
             return
         self._start_csv_import(path)
 
+    def export_csv(self) -> None:
+        title = "Экспорт паролей в CSV"
+        if not messagebox.askyesno(
+            title,
+            "Все записи, включая пароли и заметки, будут сохранены без шифрования. "
+            "Любой, у кого есть доступ к CSV-файлу, сможет их прочитать.\n\nПродолжить?",
+            default=messagebox.NO,
+            parent=self,
+        ):
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self,
+            title=title,
+            defaultextension=".csv",
+            initialfile="browser_passwords.csv",
+            filetypes=[("CSV", "*.csv")],
+        )
+        if not path:
+            return
+        try:
+            count = self.password_manager_app.export_records_to_csv(path)
+        except (ExportRecordsError, VaultError) as exc:
+            messagebox.showerror(title, str(exc), parent=self)
+            return
+        messagebox.showinfo(title, f"Экспортировано записей: {count}", parent=self)
+
     def show_csv_help(self) -> None:
         messagebox.showinfo(
             "Форматы CSV",
@@ -684,6 +878,7 @@ class Ui(ctk.CTk):
         )
 
     def _start_csv_import(self, path: str) -> None:
+        self.password_manager_app.pause_external_access(True)
         self._cancel_lock_timer()
         self._import_running = True
         self._import_queue = queue.Queue()
@@ -756,6 +951,7 @@ class Ui(ctk.CTk):
 
     def _finish_csv_import(self) -> None:
         self._import_running = False
+        self.password_manager_app.pause_external_access(False)
         if self.import_dialog is not None and self.import_dialog.winfo_exists():
             with suppress(Exception):
                 self.import_dialog.grab_release()
@@ -881,6 +1077,7 @@ class Ui(ctk.CTk):
             messagebox.showerror("Настройки", "Не удалось сохранить оформление", parent=self)
             return
         ctk.set_appearance_mode(theme)
+        self._style_records_table()
 
     def change_auto_lock(self, value: str) -> None:
         try:
@@ -896,6 +1093,7 @@ class Ui(ctk.CTk):
             return
         self._clear_clipboard_if_unchanged()
         self.password_manager_app.lock()
+        self._stop_external_api()
         self.unbind_all("<Any-KeyPress>")
         self.unbind_all("<Any-Button>")
         self.show_lock_screen()
@@ -923,6 +1121,8 @@ class Ui(ctk.CTk):
             child.destroy()
 
     def on_close(self) -> None:
+        if self._installing_update:
+            return
         if self._import_running:
             messagebox.showinfo("Импорт выполняется", "Дождитесь завершения импорта.", parent=self)
             return
@@ -935,6 +1135,7 @@ class Ui(ctk.CTk):
             self._status_job = None
         self._clear_clipboard_if_unchanged()
         self.password_manager_app.lock()
+        self._stop_external_api()
         # CustomTkinter schedules callbacks on both the root and its child widgets.
         # Cancel their Tcl timers; each widget's destroy still owns command cleanup.
         for job in self.tk.splitlist(self.tk.call("after", "info")):

@@ -1,6 +1,7 @@
 """Contracts shared by the use cases and their adapters."""
 
 from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -9,9 +10,29 @@ from models import PasswordRecord
 from password_safe.domain import ValidationError as ValidationError
 
 type ProgressCallback = Callable[[int, int, str], None]
+type CsvWriter = Callable[[Path, Iterable[PasswordRecord]], None]
+
+
+@dataclass(frozen=True, slots=True)
+class PegboardRegistrationPlan:
+    manifest: Path
+    revision: bytes | None
+    current: tuple[str, str] | None
+    desired: tuple[str, str]
+    matches: bool
+
+
+class PegboardRegistryPort(Protocol):
+    def inspect(self, chrome_data: Path, extension_id: str) -> PegboardRegistrationPlan: ...
+
+    def write(self, plan: PegboardRegistrationPlan) -> None: ...
 
 
 class ImportRecordsError(ValidationError):
+    pass
+
+
+class ExportRecordsError(ValidationError):
     pass
 
 
@@ -92,3 +113,12 @@ class SettingsPort(Protocol):
 class PasswordClipboard(Protocol):
     def copy_password(self, value: str) -> None: ...
     def clear_password(self) -> None: ...
+
+
+class UpdateDownloadPort(Protocol):
+    def workspace(self) -> AbstractContextManager[Path]: ...
+    def download(self, tag: str, sha256: str, destination: Path, progress: ProgressCallback) -> None: ...
+
+
+class UpdateInstallPort(Protocol):
+    def schedule(self, artifact: Path) -> None: ...
